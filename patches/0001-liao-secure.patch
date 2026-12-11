@@ -1,0 +1,1243 @@
+diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
+new file mode 100644
+index 0000000..abd504f
+--- /dev/null
++++ b/app/liao_bridge.main.ts
+@@ -0,0 +1,398 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure: the local link to Liao, which runs on the same computer.
++//
++// Liao starts this program with the environment variable
++//   LIAO_SECURE_BRIDGE=<pipe name>;<one-time key>
++// and serves a named pipe that only the current Windows user can open. Over
++// it we ask Liao for translations (Liao signs in, picks the language and
++// charges the user, exactly like its other platforms) and report the unread
++// count. One JSON message per line; replies carry the request id.
++//
++// Without the variable, or while Liao is not reachable, nothing changes:
++// Signal works as usual and no translation UI is shown.
++//
++// Nothing here talks to the Signal servers.
++
++import { app, ipcMain, safeStorage, webContents } from 'electron';
++import { connect, type Socket } from 'node:net';
++import { createHash, randomUUID } from 'node:crypto';
++import { join } from 'node:path';
++import { readFile, writeFile } from 'node:fs/promises';
++
++import { createLogger } from '../ts/logging/log.std.ts';
++import type {
++  LiaoBridgeSettings,
++  LiaoBridgeState,
++  LiaoTranslateRequest,
++  LiaoTranslateResult,
++} from '../ts/liao/types.std.ts';
++
++const log = createLogger('liaoBridge');
++
++const BRIDGE_VERSION = 1;
++const RETRY_MS = 5000;
++const REQUEST_TIMEOUT_MS = 20000;
++const MAX_IN_FLIGHT = 4;
++const CACHE_LIMIT = 5000;
++
++// Read once and remove, so the key never reaches any child process.
++const rawBridge = process.env.LIAO_SECURE_BRIDGE;
++delete process.env.LIAO_SECURE_BRIDGE;
++
++function parseBridge(
++  raw: string | undefined
++): { pipe: string; key: string } | undefined {
++  if (!raw) {
++    return undefined;
++  }
++  const at = raw.lastIndexOf(';');
++  if (at <= 0) {
++    return undefined;
++  }
++  const name = raw.slice(0, at).trim();
++  const key = raw.slice(at + 1).trim();
++  if (!name || !key) {
++    return undefined;
++  }
++  const pipe = name.startsWith('\\\\.\\pipe\\') ? name : `\\\\.\\pipe\\${name}`;
++  return { pipe, key };
++}
++
++const target = parseBridge(rawBridge);
++
++let state: LiaoBridgeState = {
++  status: target ? 'connecting' : 'off',
++  settings: undefined,
++};
++
++let socket: Socket | undefined;
++let lineBuffer = '';
++let lastUnread: number | undefined;
++let retryTimer: NodeJS.Timeout | undefined;
++
++type Pending = {
++  resolve: (reply: Record<string, unknown>) => void;
++  timer: NodeJS.Timeout;
++};
++const pending = new Map<string, Pending>();
++let inFlight = 0;
++const waiting: Array<() => void> = [];
++
++function broadcast(): void {
++  for (const contents of webContents.getAllWebContents()) {
++    if (!contents.isDestroyed()) {
++      contents.send('liao-bridge:changed', state);
++    }
++  }
++}
++
++function setState(next: LiaoBridgeState): void {
++  state = next;
++  broadcast();
++}
++
++function send(message: Record<string, unknown>): boolean {
++  if (!socket || socket.destroyed) {
++    return false;
++  }
++  socket.write(`${JSON.stringify(message)}\n`);
++  return true;
++}
++
++function request(
++  message: Record<string, unknown>,
++  timeoutMs = REQUEST_TIMEOUT_MS
++): Promise<Record<string, unknown>> {
++  const id = randomUUID();
++  return new Promise(resolve => {
++    const timer = setTimeout(() => {
++      pending.delete(id);
++      resolve({ id, ok: false, error: 'timeout' });
++    }, timeoutMs);
++    pending.set(id, { resolve, timer });
++    if (!send({ ...message, id })) {
++      clearTimeout(timer);
++      pending.delete(id);
++      resolve({ id, ok: false, error: 'disconnected' });
++    }
++  });
++}
++
++function failAllPending(): void {
++  for (const [id, entry] of pending) {
++    clearTimeout(entry.timer);
++    entry.resolve({ id, ok: false, error: 'disconnected' });
++  }
++  pending.clear();
++}
++
++function readSettings(value: unknown): LiaoBridgeSettings {
++  const v = (value ?? {}) as Record<string, unknown>;
++  return {
++    myLanguage: typeof v.myLanguage === 'string' ? v.myLanguage : undefined,
++    autoTranslateIncoming: v.autoTranslateIncoming !== false,
++    composerTranslate: v.composerTranslate !== false,
++    translateOwnMessages: v.translateOwnMessages === true,
++  };
++}
++
++function onLine(line: string): void {
++  let message: Record<string, unknown>;
++  try {
++    message = JSON.parse(line);
++  } catch {
++    log.warn('ignoring a line that is not JSON');
++    return;
++  }
++  const id = typeof message.id === 'string' ? message.id : undefined;
++  if (id && pending.has(id)) {
++    const entry = pending.get(id);
++    pending.delete(id);
++    if (entry) {
++      clearTimeout(entry.timer);
++      entry.resolve(message);
++    }
++    return;
++  }
++  if (message.type === 'settings') {
++    setState({ status: state.status, settings: readSettings(message.settings) });
++  }
++}
++
++function scheduleRetry(): void {
++  if (!target || retryTimer) {
++    return;
++  }
++  retryTimer = setTimeout(() => {
++    retryTimer = undefined;
++    connectOnce();
++  }, RETRY_MS);
++}
++
++function connectOnce(): void {
++  if (!target) {
++    return;
++  }
++  const s = connect(target.pipe);
++  socket = s;
++  lineBuffer = '';
++  s.setEncoding('utf8');
++
++  s.on('connect', async () => {
++    const reply = await request(
++      {
++        type: 'hello',
++        key: target.key,
++        bridgeVersion: BRIDGE_VERSION,
++        signalVersion: app.getVersion(),
++      },
++      10000
++    );
++    if (reply.ok !== true) {
++      log.warn(`hello refused (${String(reply.error)})`);
++      s.destroy();
++      return;
++    }
++    log.info('connected to Liao');
++    setState({ status: 'connected', settings: readSettings(reply.settings) });
++    if (lastUnread !== undefined) {
++      send({ type: 'unread', total: lastUnread });
++    }
++  });
++
++  s.on('data', (chunk: string) => {
++    lineBuffer += chunk;
++    let newline = lineBuffer.indexOf('\n');
++    while (newline >= 0) {
++      const line = lineBuffer.slice(0, newline).trim();
++      lineBuffer = lineBuffer.slice(newline + 1);
++      if (line) {
++        onLine(line);
++      }
++      newline = lineBuffer.indexOf('\n');
++    }
++  });
++
++  s.on('error', error => {
++    log.info(`pipe not available (${error.message.split('\n')[0]})`);
++  });
++
++  s.on('close', () => {
++    if (socket === s) {
++      socket = undefined;
++    }
++    failAllPending();
++    if (state.status !== 'connecting') {
++      setState({ status: 'connecting', settings: state.settings });
++    }
++    scheduleRetry();
++  });
++}
++
++// ---- translation cache (incoming messages only) ----------------------------
++// Encrypted with the Windows user's key (DPAPI through safeStorage), like the
++// Signal database key. Without safeStorage the cache stays in memory only.
++
++const cache = new Map<string, { t: string; s?: string }>();
++let cacheLoaded = false;
++let cacheSaveTimer: NodeJS.Timeout | undefined;
++
++function cacheFile(): string {
++  return join(app.getPath('userData'), 'liao-translations.bin');
++}
++
++async function loadCache(): Promise<void> {
++  if (cacheLoaded) {
++    return;
++  }
++  cacheLoaded = true;
++  try {
++    if (!safeStorage.isEncryptionAvailable()) {
++      return;
++    }
++    const data = await readFile(cacheFile());
++    const parsed = JSON.parse(safeStorage.decryptString(data)) as Array<
++      [string, { t: string; s?: string }]
++    >;
++    for (const [k, v] of parsed) {
++      cache.set(k, v);
++    }
++  } catch {
++    // no cache yet, or unreadable: start empty
++  }
++}
++
++function saveCacheSoon(): void {
++  if (cacheSaveTimer) {
++    return;
++  }
++  cacheSaveTimer = setTimeout(async () => {
++    cacheSaveTimer = undefined;
++    try {
++      if (!safeStorage.isEncryptionAvailable()) {
++        return;
++      }
++      const data = safeStorage.encryptString(JSON.stringify([...cache]));
++      await writeFile(cacheFile(), data);
++    } catch (error) {
++      log.warn(`could not save the translation cache: ${String(error)}`);
++    }
++  }, 2000);
++}
++
++function cacheKey(req: LiaoTranslateRequest): string | undefined {
++  if (req.direction !== 'incoming' || !req.messageId) {
++    return undefined;
++  }
++  const lang = state.settings?.myLanguage ?? '';
++  const textHash = createHash('sha256').update(req.text).digest('hex').slice(0, 16);
++  return `${req.messageId}|${lang}|${textHash}`;
++}
++
++function conversationKey(conversationId: string | undefined): string {
++  return createHash('sha256')
++    .update(`liao-secure:${conversationId ?? ''}`)
++    .digest('hex')
++    .slice(0, 32);
++}
++
++async function acquireSlot(): Promise<void> {
++  if (inFlight < MAX_IN_FLIGHT) {
++    inFlight += 1;
++    return;
++  }
++  await new Promise<void>(resolve => waiting.push(resolve));
++  inFlight += 1;
++}
++
++function releaseSlot(): void {
++  inFlight -= 1;
++  waiting.shift()?.();
++}
++
++export async function translate(
++  req: LiaoTranslateRequest
++): Promise<LiaoTranslateResult> {
++  if (state.status !== 'connected') {
++    return { ok: false, error: 'disconnected' };
++  }
++  const text = String(req.text ?? '');
++  if (!text.trim() || text.length > 8000) {
++    return { ok: false, error: 'invalid' };
++  }
++
++  await loadCache();
++  const key = cacheKey(req);
++  const hit = key ? cache.get(key) : undefined;
++  if (key && hit) {
++    // refresh order for the size limit
++    cache.delete(key);
++    cache.set(key, hit);
++    return { ok: true, translated: hit.t, sourceLanguage: hit.s, cached: true };
++  }
++
++  await acquireSlot();
++  try {
++    const reply = await request({
++      type: 'translate',
++      text,
++      direction: req.direction === 'outgoing' ? 'outgoing' : 'incoming',
++      conversationKey: conversationKey(req.conversationId),
++      conversationTitle: req.conversationTitle ?? '',
++    });
++    if (reply.ok === true && typeof reply.translated === 'string') {
++      const result: LiaoTranslateResult = {
++        ok: true,
++        translated: reply.translated,
++        sourceLanguage:
++          typeof reply.sourceLanguage === 'string'
++            ? reply.sourceLanguage
++            : undefined,
++      };
++      if (key) {
++        cache.set(key, { t: reply.translated, s: result.sourceLanguage });
++        while (cache.size > CACHE_LIMIT) {
++          const oldest = cache.keys().next().value;
++          if (oldest === undefined) {
++            break;
++          }
++          cache.delete(oldest);
++        }
++        saveCacheSoon();
++      }
++      return result;
++    }
++    return {
++      ok: false,
++      error: typeof reply.error === 'string' ? reply.error : 'unavailable',
++    };
++  } finally {
++    releaseSlot();
++  }
++}
++
++export function reportUnread(total: number): void {
++  if (!Number.isFinite(total) || total < 0) {
++    return;
++  }
++  lastUnread = Math.floor(total);
++  if (state.status === 'connected') {
++    send({ type: 'unread', total: lastUnread });
++  }
++}
++
++export function startLiaoBridge(): void {
++  ipcMain.handle('liao-bridge:state', () => state);
++  ipcMain.handle(
++    'liao-bridge:translate',
++    (_event, req: LiaoTranslateRequest) => translate(req)
++  );
++  if (target) {
++    log.info('Liao bridge configured, connecting');
++    connectOnce();
++  } else {
++    log.info('no Liao bridge configured, running as plain Signal');
++  }
++}
+diff --git a/app/main.main.ts b/app/main.main.ts
+index e8cfc1d..3b5d2d5 100644
+--- a/app/main.main.ts
++++ b/app/main.main.ts
+@@ -39,6 +39,8 @@ import type {
+ import { z } from 'zod';
+ 
+ import { packageJson } from '../ts/util/packageJson.main.ts';
++import { getLiaoAppName } from '../ts/util/liaoBrand.std.ts';
++import { reportUnread as liaoReportUnread, startLiaoBridge } from './liao_bridge.main.ts';
+ import * as GlobalErrors from './global_errors.main.ts';
+ import { setup as setupCrashReports } from './crashReports.main.ts';
+ import { setup as setupSpellChecker } from './spell_check.main.ts';
+@@ -2254,6 +2256,8 @@ electronProtocol.registerSchemesAsPrivileged([
+ // Some APIs can only be used after this event occurs.
+ let ready = false;
+ app.on('ready', async () => {
++  // Liao Secure: local link to Liao (translation, unread count)
++  startLiaoBridge();
+   dns.setFallback(await getDNSFallback());
+   if (DISABLE_IPV6) {
+     dns.setIPv6Enabled(false);
+@@ -2819,27 +2823,13 @@ app.on(
+   }
+ );
+ 
+-if (!app.isDefaultProtocolClient('sgnl')) {
+-  log.info('setting signal as the default app for the sgnl url scheme');
+-  app.setAsDefaultProtocolClient('sgnl');
+-} else {
+-  log.info(
+-    'signal is already registered as the default app for the sgnl url scheme.'
+-  );
+-}
+-if (!app.isDefaultProtocolClient('signalcaptcha')) {
+-  log.info(
+-    'setting signal as the default app for the signalcaptcha url scheme'
+-  );
+-  app.setAsDefaultProtocolClient('signalcaptcha');
+-} else {
+-  log.info(
+-    'signal is already registered as the default app for the sgnl url scheme.'
+-  );
+-}
++// Liao Secure: do not take over the sgnl:// and signalcaptcha:// links from
++//   the official Signal app. Several accounts may run at once, each with its
++//   own data folder, so a link has no single place to go.
+ 
+ ipc.on('set-badge-count', (_event: Electron.Event, badgeCount: number) => {
+   app.setBadgeCount(badgeCount);
++  liaoReportUnread(badgeCount);
+ });
+ 
+ ipc.on('remove-setup-menu-items', () => {
+@@ -3011,7 +3001,7 @@ ipc.on('get-config', async event => {
+   const theme = await getResolvedThemeSetting();
+ 
+   const parsed = safeParseLoose(rendererConfigSchema, {
+-    name: packageJson.productName,
++    name: getLiaoAppName(getResolvedMessagesLocale().name),
+     resolvedTranslationsLocale: getResolvedMessagesLocale().name,
+     resolvedTranslationsLocaleDirection: getResolvedMessagesLocale().direction,
+     hourCyclePreference: getResolvedMessagesLocale().hourCyclePreference,
+diff --git a/app/startup_config.main.ts b/app/startup_config.main.ts
+index 9bfb58e..ad9b1e8 100644
+--- a/app/startup_config.main.ts
++++ b/app/startup_config.main.ts
+@@ -15,7 +15,8 @@ GlobalErrors.addHandler();
+ // set such that only we have read access to our files
+ process.umask(0o077);
+ 
+-export const AUMID = `org.whispersystems.${packageJson.name}`;
++// Liao Secure: own Windows app id, so it never groups with the official app
++export const AUMID = `app.helloliao.${packageJson.name}`;
+ log.info('Set Windows Application User Model ID (AUMID)', {
+   AUMID,
+ });
+diff --git a/app/user_config.main.ts b/app/user_config.main.ts
+index 133768a..c6d8e65 100644
+--- a/app/user_config.main.ts
++++ b/app/user_config.main.ts
+@@ -11,8 +11,19 @@ import * as Errors from '../ts/types/errors.std.ts';
+ import OS from '../ts/util/os/osMain.node.ts';
+ 
+ let userData: string | undefined;
+-// Use separate data directory for benchmarks & development
+-if (process.env.SIGNAL_TEST_INFRA_TEST) {
++
++// Liao Secure: one data folder per account, passed by Liao at launch as
++//   --liao-data-dir=<path>  (or the LIAO_SECURE_DATA_DIR environment variable)
++const LIAO_DATA_DIR_ARG = '--liao-data-dir=';
++const liaoDataDir =
++  process.argv
++    .find(arg => arg.startsWith(LIAO_DATA_DIR_ARG))
++    ?.slice(LIAO_DATA_DIR_ARG.length)
++    .replace(/^"(.*)"$/, '$1') || process.env.LIAO_SECURE_DATA_DIR;
++
++if (liaoDataDir) {
++  userData = liaoDataDir;
++} else if (process.env.SIGNAL_TEST_INFRA_TEST) {
+   // Signal-Test-Infra-Private uses this
+   // oxlint-disable-next-line no-console
+   console.info('skipping user data override for test');
+diff --git a/ts/components/About.dom.tsx b/ts/components/About.dom.tsx
+index 5c5970c..54435db 100644
+--- a/ts/components/About.dom.tsx
++++ b/ts/components/About.dom.tsx
+@@ -6,6 +6,11 @@ import type { JSX } from 'react';
+ import type { LocalizerType } from '../types/Util.std.ts';
+ import { useEscapeHandling } from '../hooks/useEscapeHandling.dom.ts';
+ import { tw } from '../axo/tw.dom.tsx';
++import {
++  LIAO_SOURCE_URL,
++  getLiaoSourceLabel,
++  getLiaoUnofficialNotice,
++} from '../util/liaoBrand.std.ts';
+ 
+ export type AboutProps = Readonly<{
+   closeAbout: () => unknown;
+@@ -47,6 +52,12 @@ export function About({
+         <div className="About__Body">{version}</div>
+         <div className="About__Body">{env}</div>
+         <br />
++        <div className="About__Body">
++          {getLiaoUnofficialNotice(i18n.getLocale())}
++        </div>
++        <div>
++          <a href={LIAO_SOURCE_URL}>{getLiaoSourceLabel(i18n.getLocale())}</a>
++        </div>
+         <div>
+           <a href="https://signal.org">signal.org</a>
+         </div>
+diff --git a/ts/components/BrandedQRCode.dom.tsx b/ts/components/BrandedQRCode.dom.tsx
+index b6a56d0..f7b3aa0 100644
+--- a/ts/components/BrandedQRCode.dom.tsx
++++ b/ts/components/BrandedQRCode.dom.tsx
+@@ -37,7 +37,14 @@ const LOGO_PATH =
+ const AUTODETECT_TYPE_NUMBER = 0;
+ const ERROR_CORRECTION_LEVEL = 'H';
+ const CENTER_CUTAWAY_PERCENTAGE = 30 / 184;
++// Liao Secure: the Signal logo below is no longer drawn; kept so upstream
++// changes to this file still merge cleanly.
++void LOGO_PATH;
+ const CENTER_LOGO_PERCENTAGE = 38 / 184;
++const LIAO_GLYPH_STEM =
++  'M4.5 6.5A3.5 3.5 0 0 1 11.5 6.5V19.5H8A3.5 3.5 0 0 1 4.5 16Z';
++const LIAO_GLYPH_BUBBLE =
++  'M12.75 10H15.25A4.25 4.25 0 0 1 19.5 14.25V15.25A4.25 4.25 0 0 1 18.8 17.6L19.8 20.4C20 21 19.35 21.45 18.85 21.05L16.1 19.5H12.75A4.25 4.25 0 0 1 8.5 15.25V14.25A4.25 4.25 0 0 1 12.75 10Z';
+ const QR_NATIVE_SIZE = 36;
+ 
+ type ComputeResultType = Readonly<{
+@@ -136,7 +143,11 @@ export function BrandedQRCode({ size, link, color }: PropsType): JSX.Element {
+       <g
+         transform={`translate(${LOGO_X} ${LOGO_Y}) scale(${LOGO_SCALE} ${LOGO_SCALE})`}
+       >
+-        <path fill={color} d={LOGO_PATH} />
++        {/* Liao Secure: the Liao glyph instead of the Signal logo */}
++        <g transform="translate(18 18) scale(1.68) translate(-12.15 -12.1)">
++          <path fill={color} d={LIAO_GLYPH_STEM} />
++          <path fill={color} d={LIAO_GLYPH_BUBBLE} />
++        </g>
+       </g>
+     </>
+   );
+diff --git a/ts/components/CompositionInput.dom.tsx b/ts/components/CompositionInput.dom.tsx
+index a7a8921..52b914e 100644
+--- a/ts/components/CompositionInput.dom.tsx
++++ b/ts/components/CompositionInput.dom.tsx
+@@ -94,6 +94,11 @@ import { tw } from '../axo/tw.dom.tsx';
+ import type { Emoji } from '../axo/emoji.std.ts';
+ import { RecoveryKeyPasteWarning } from './RecoveryKeyPasteWarning.dom.tsx';
+ import { mergeProps, useFocusVisible, useFocusWithin } from 'react-aria';
++import {
++  LiaoComposerHint,
++  liaoHandleEnter,
++  liaoHandleEscape,
++} from '../liao/composerTranslate.dom.tsx';
+ 
+ const log = createLogger('CompositionInput');
+ 
+@@ -527,6 +532,21 @@ export function CompositionInput(props: Props): ReactElement {
+       return true;
+     }
+ 
++    // Liao Secure: 1st Enter translates, 2nd Enter sends
++    const liaoDraft = getTextAndRanges();
++    if (
++      liaoHandleEnter({
++        quill,
++        text: liaoDraft.text,
++        hasRanges: liaoDraft.bodyRanges.length > 0,
++        conversationId: propsRef.current.conversationId ?? undefined,
++        conversationTitle: undefined,
++        setText: liaoText => setContents(liaoText, undefined, true),
++      })
++    ) {
++      return false;
++    }
++
+     submit();
+ 
+     return false;
+@@ -582,6 +602,13 @@ export function CompositionInput(props: Props): ReactElement {
+       }
+     }
+ 
++    // Liao Secure: Esc restores the text from before the translation
++    if (
++      liaoHandleEscape(quill, liaoText => setContents(liaoText, undefined, true))
++    ) {
++      return false;
++    }
++
+     return true;
+   };
+ 
+@@ -1081,6 +1108,10 @@ export function CompositionInput(props: Props): ReactElement {
+           onClose={() => onCloseLinkPreview?.(conversationId)}
+         />
+       )}
++      <LiaoComposerHint
++        conversationId={conversationId ?? undefined}
++        locale={i18n.getLocale()}
++      />
+       {children}
+       {isViewOnceActive && (
+         <div className="module-composition-input__view-once-placeholder">
+diff --git a/ts/components/conversation/Message.dom.tsx b/ts/components/conversation/Message.dom.tsx
+index 7c0f5da..f8d290b 100644
+--- a/ts/components/conversation/Message.dom.tsx
++++ b/ts/components/conversation/Message.dom.tsx
+@@ -124,6 +124,7 @@ import { Emoji } from '../../axo/emoji.std.ts';
+ import { AxoButton } from '../../axo/AxoButton.dom.tsx';
+ import { TargetedMessageSource } from '../../state/ducks/conversationsEnums.std.ts';
+ import { isReleaseNoteCtaId } from '../../types/releaseNotes.std.ts';
++import { LiaoMessageTranslation } from '../../liao/LiaoMessageTranslation.dom.tsx';
+ 
+ const { drop, take, unescape } = lodash;
+ 
+@@ -2468,6 +2469,18 @@ export class Message extends PureComponent<Props, State> {
+             textAttachment={textAttachment}
+           />
+         )}
++        {messageStatusContents == null &&
++          text != null &&
++          !deletedForEveryone && (
++            <LiaoMessageTranslation
++              messageId={id}
++              text={text}
++              direction={direction}
++              conversationId={this.props.conversationId}
++              conversationTitle={this.props.conversationTitle}
++              locale={i18n.getLocale()}
++            />
++          )}
+         {this.#getMetadataPlacement() === MetadataPlacement.InlineWithText && (
+           <MessageTextMetadataSpacer metadataWidth={metadataWidth} />
+         )}
+diff --git a/ts/components/installScreen/InstallScreenSignalLogo.dom.tsx b/ts/components/installScreen/InstallScreenSignalLogo.dom.tsx
+index d1e9938..6414ba4 100644
+--- a/ts/components/installScreen/InstallScreenSignalLogo.dom.tsx
++++ b/ts/components/installScreen/InstallScreenSignalLogo.dom.tsx
+@@ -2,8 +2,8 @@
+ // SPDX-License-Identifier: AGPL-3.0-only
+ 
+ import type { ReactElement } from 'react';
+-import { AxoBrand } from '../../axo/AxoBrand.dom.tsx';
+ import { tw } from '../../axo/tw.dom.tsx';
++import { LIAO_APP_NAME_ZH } from '../../util/liaoBrand.std.ts';
+ 
+ export function InstallScreenSignalLogo(): ReactElement {
+   return (
+@@ -12,7 +12,13 @@ export function InstallScreenSignalLogo(): ReactElement {
+         'absolute inset-s-8 top-[calc(35px+var(--title-bar-drag-area-height))]'
+       )}
+     >
+-      <AxoBrand.LogoAndWordMark maxWidth={112} />
++      {/* Liao Secure: own mark and name instead of the Signal logo */}
++      <div className={tw('flex items-center gap-2')}>
++        <img src="images/liao-secure.svg" width={32} height={32} alt="" />
++        <span className={tw('type-title-medium text-label-primary')}>
++          {LIAO_APP_NAME_ZH}
++        </span>
++      </div>
+     </div>
+   );
+ }
+diff --git a/ts/liao/LiaoMessageTranslation.dom.tsx b/ts/liao/LiaoMessageTranslation.dom.tsx
+new file mode 100644
+index 0000000..ae0eba4
+--- /dev/null
++++ b/ts/liao/LiaoMessageTranslation.dom.tsx
+@@ -0,0 +1,142 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure: a translation line under the text of a message from the other
++// side. Only translated once the bubble is on screen, so opening a long chat
++// does not translate (and charge for) its whole history. Results are cached
++// by the main process.
++
++import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
++import type { JSX } from 'react';
++
++import type { LiaoBridgeState, LiaoTranslateResult } from './types.std.ts';
++import { liaoErrorText, liaoText } from './types.std.ts';
++
++const OFF: LiaoBridgeState = { status: 'off', settings: undefined };
++const noop = () => () => undefined;
++
++export function useLiaoBridgeState(): LiaoBridgeState {
++  const bridge = window.LiaoBridge;
++  return useSyncExternalStore(
++    bridge?.subscribe ?? noop,
++    bridge?.getState ?? (() => OFF)
++  );
++}
++
++function sameText(a: string, b: string): boolean {
++  return a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
++}
++
++export type LiaoMessageTranslationProps = Readonly<{
++  messageId: string;
++  text: string;
++  direction: 'incoming' | 'outgoing';
++  conversationId?: string;
++  conversationTitle?: string;
++  locale?: string;
++}>;
++
++export function LiaoMessageTranslation({
++  messageId,
++  text,
++  direction,
++  conversationId,
++  conversationTitle,
++  locale,
++}: LiaoMessageTranslationProps): JSX.Element | null {
++  const bridgeState = useLiaoBridgeState();
++  const settings = bridgeState.settings;
++  const enabled =
++    bridgeState.status === 'connected' &&
++    settings != null &&
++    settings.autoTranslateIncoming &&
++    (direction === 'incoming' || settings.translateOwnMessages) &&
++    text.trim().length > 0;
++
++  const ref = useRef<HTMLDivElement>(null);
++  const [visible, setVisible] = useState(false);
++  const [result, setResult] = useState<LiaoTranslateResult | 'pending'>();
++
++  useEffect(() => {
++    if (!enabled || visible || !ref.current) {
++      return undefined;
++    }
++    const observer = new IntersectionObserver(entries => {
++      if (entries.some(entry => entry.isIntersecting)) {
++        setVisible(true);
++        observer.disconnect();
++      }
++    });
++    observer.observe(ref.current);
++    return () => observer.disconnect();
++  }, [enabled, visible]);
++
++  useEffect(() => {
++    if (!enabled || !visible || !window.LiaoBridge) {
++      return undefined;
++    }
++    let cancelled = false;
++    setResult('pending');
++    window.LiaoBridge.translate({
++      text,
++      direction: 'incoming',
++      messageId,
++      conversationId,
++      conversationTitle,
++    }).then(
++      r => {
++        if (!cancelled) {
++          setResult(r);
++        }
++      },
++      () => {
++        if (!cancelled) {
++          setResult({ ok: false, error: 'unavailable' });
++        }
++      }
++    );
++    return () => {
++      cancelled = true;
++    };
++  }, [enabled, visible, text, messageId, conversationId, conversationTitle]);
++
++  if (!enabled) {
++    return null;
++  }
++
++  let content: string | undefined;
++  let isError = false;
++  if (result === 'pending') {
++    content = liaoText(locale, '翻译中…', 'Translating…');
++  } else if (result?.ok && result.translated) {
++    content = sameText(result.translated, text) ? undefined : result.translated;
++  } else if (result && !result.ok) {
++    content = `${liaoText(locale, '翻译失败：', 'Not translated: ')}${liaoErrorText(locale, result.error)}`;
++    isError = true;
++  }
++
++  return (
++    <div
++      ref={ref}
++      className="LiaoMessageTranslation"
++      data-liao-translation={result === 'pending' ? 'pending' : result?.ok ? 'ok' : result ? 'error' : 'waiting'}
++      dir="auto"
++      style={
++        content
++          ? {
++              marginTop: 6,
++              paddingTop: 6,
++              borderTop: '1px solid currentColor',
++              borderTopColor: 'rgba(127,127,127,0.3)',
++              whiteSpace: 'pre-wrap',
++              overflowWrap: 'anywhere',
++              opacity: isError || result === 'pending' ? 0.6 : 0.9,
++              fontSize: isError || result === 'pending' ? '0.85em' : undefined,
++            }
++          : { height: 0 }
++      }
++    >
++      {content}
++    </div>
++  );
++}
+diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
+new file mode 100644
+index 0000000..c727bb8
+--- /dev/null
++++ b/ts/liao/bridge.preload.ts
+@@ -0,0 +1,45 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure: renderer side of the Liao link (see app/liao_bridge.main.ts).
++
++import { ipcRenderer } from 'electron';
++
++import type {
++  LiaoBridgeApi,
++  LiaoBridgeState,
++  LiaoTranslateRequest,
++  LiaoTranslateResult,
++} from './types.std.ts';
++
++let state: LiaoBridgeState = { status: 'off', settings: undefined };
++const listeners = new Set<() => void>();
++
++function update(next: LiaoBridgeState): void {
++  state = next;
++  for (const listener of listeners) {
++    listener();
++  }
++}
++
++ipcRenderer.on('liao-bridge:changed', (_event, next: LiaoBridgeState) =>
++  update(next)
++);
++ipcRenderer
++  .invoke('liao-bridge:state')
++  .then((next: LiaoBridgeState) => update(next))
++  .catch(() => undefined);
++
++const api: LiaoBridgeApi = {
++  getState: () => state,
++  subscribe: listener => {
++    listeners.add(listener);
++    return () => {
++      listeners.delete(listener);
++    };
++  },
++  translate: (req: LiaoTranslateRequest): Promise<LiaoTranslateResult> =>
++    ipcRenderer.invoke('liao-bridge:translate', req),
++};
++
++window.LiaoBridge = api;
+diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
+new file mode 100644
+index 0000000..e32102b
+--- /dev/null
++++ b/ts/liao/composerTranslate.dom.tsx
+@@ -0,0 +1,210 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure: Enter in the message box translates first, Enter again sends.
++//
++//   1st Enter  -> the text goes to Liao, the translation replaces it in the
++//                 box, the original is shown above the box. Nothing is sent.
++//   2nd Enter  -> Signal sends what is in the box (the user may have edited it).
++//   Esc        -> back to the original text.
++//   Failure    -> the text stays as typed, the reason is shown, nothing is sent.
++//
++// When Liao is not connected, or the composer translation is switched off in
++// Liao, Enter behaves exactly as in Signal.
++
++import { useSyncExternalStore } from 'react';
++import type { JSX } from 'react';
++
++import { liaoErrorText, liaoText } from './types.std.ts';
++
++type QuillLike = {
++  on: (event: 'text-change', handler: () => void) => unknown;
++  off: (event: 'text-change', handler: () => void) => unknown;
++  getText: () => string;
++};
++
++type Hint = Readonly<
++  | { kind: 'pending'; conversationId: string | undefined }
++  | { kind: 'applied'; conversationId: string | undefined; original: string }
++  | { kind: 'error'; conversationId: string | undefined; error: string | undefined }
++>;
++
++type Applied = {
++  conversationId: string | undefined;
++  original: string;
++  stop: () => void;
++};
++
++const applied = new WeakMap<object, Applied>();
++const busy = new WeakSet<object>();
++let hint: Hint | undefined;
++const listeners = new Set<() => void>();
++
++function setHint(next: Hint | undefined): void {
++  hint = next;
++  for (const listener of listeners) {
++    listener();
++  }
++}
++
++function clearApplied(quill: object): void {
++  const entry = applied.get(quill);
++  if (entry) {
++    entry.stop();
++    applied.delete(quill);
++  }
++  if (hint?.kind === 'applied') {
++    setHint(undefined);
++  }
++}
++
++function composerEnabled(): boolean {
++  const state = window.LiaoBridge?.getState();
++  return (
++    state?.status === 'connected' && state.settings?.composerTranslate === true
++  );
++}
++
++export type LiaoEnterOptions = Readonly<{
++  quill: QuillLike;
++  text: string;
++  hasRanges: boolean;
++  conversationId: string | undefined;
++  conversationTitle: string | undefined;
++  setText: (text: string) => void;
++}>;
++
++/** Returns true when Liao handled the Enter and Signal must not send. */
++export function liaoHandleEnter(options: LiaoEnterOptions): boolean {
++  const { quill, text, hasRanges, conversationId, conversationTitle, setText } =
++    options;
++
++  if (busy.has(quill)) {
++    return true; // still translating: swallow the key
++  }
++
++  const entry = applied.get(quill);
++  if (entry && entry.conversationId === conversationId) {
++    // 2nd Enter: send what is in the box
++    clearApplied(quill);
++    return false;
++  }
++  if (entry) {
++    clearApplied(quill);
++  }
++
++  if (!composerEnabled() || hasRanges || !text.trim() || !window.LiaoBridge) {
++    return false;
++  }
++
++  busy.add(quill);
++  setHint({ kind: 'pending', conversationId });
++  window.LiaoBridge.translate({
++    text,
++    direction: 'outgoing',
++    conversationId,
++    conversationTitle,
++  }).then(
++    result => {
++      busy.delete(quill);
++      if (result.ok && result.translated && result.translated.trim()) {
++        setText(result.translated);
++        const onChange = () => {
++          if (!quill.getText().trim()) {
++            clearApplied(quill);
++          }
++        };
++        quill.on('text-change', onChange);
++        applied.set(quill, {
++          conversationId,
++          original: text,
++          stop: () => quill.off('text-change', onChange),
++        });
++        setHint({ kind: 'applied', conversationId, original: text });
++      } else {
++        setHint({ kind: 'error', conversationId, error: result.error });
++      }
++    },
++    () => {
++      busy.delete(quill);
++      setHint({ kind: 'error', conversationId, error: 'unavailable' });
++    }
++  );
++  return true;
++}
++
++/** Returns true when Liao handled the Esc (restored the original text). */
++export function liaoHandleEscape(
++  quill: QuillLike,
++  setText: (text: string) => void
++): boolean {
++  const entry = applied.get(quill);
++  if (!entry) {
++    if (hint?.kind === 'error') {
++      setHint(undefined);
++      return true;
++    }
++    return false;
++  }
++  clearApplied(quill);
++  setText(entry.original);
++  return true;
++}
++
++function subscribe(listener: () => void): () => void {
++  listeners.add(listener);
++  return () => {
++    listeners.delete(listener);
++  };
++}
++
++export function LiaoComposerHint({
++  conversationId,
++  locale,
++}: Readonly<{
++  conversationId: string | undefined;
++  locale: string | undefined;
++}>): JSX.Element | null {
++  const current = useSyncExternalStore(subscribe, () => hint);
++  if (!current || current.conversationId !== conversationId) {
++    return null;
++  }
++
++  let text: string;
++  if (current.kind === 'pending') {
++    text = liaoText(locale, '正在翻译…', 'Translating…');
++  } else if (current.kind === 'applied') {
++    const original =
++      current.original.length > 120
++        ? `${current.original.slice(0, 120)}…`
++        : current.original;
++    text = `${liaoText(locale, '原文：', 'Original: ')}${original}  ·  ${liaoText(
++      locale,
++      '再按回车发送，Esc 恢复原文',
++      'Enter to send, Esc for the original'
++    )}`;
++  } else {
++    text = `${liaoText(locale, '没有发送，翻译失败：', 'Not sent, translation failed: ')}${liaoErrorText(
++      locale,
++      current.error
++    )}`;
++  }
++
++  return (
++    <div
++      className="LiaoComposerHint"
++      data-liao-hint={current.kind}
++      dir="auto"
++      style={{
++        padding: '4px 12px',
++        fontSize: '12px',
++        opacity: 0.75,
++        whiteSpace: 'nowrap',
++        overflow: 'hidden',
++        textOverflow: 'ellipsis',
++      }}
++    >
++      {text}
++    </div>
++  );
++}
+diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
+new file mode 100644
+index 0000000..1424f61
+--- /dev/null
++++ b/ts/liao/types.std.ts
+@@ -0,0 +1,81 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++export type LiaoBridgeSettings = Readonly<{
++  myLanguage?: string;
++  autoTranslateIncoming: boolean;
++  composerTranslate: boolean;
++  // Test only: also translate our own messages (Note to Self has no
++  // incoming messages). Liao itself never turns this on.
++  translateOwnMessages: boolean;
++}>;
++
++export type LiaoBridgeState = Readonly<{
++  status: 'off' | 'connecting' | 'connected';
++  settings: LiaoBridgeSettings | undefined;
++}>;
++
++export type LiaoTranslateRequest = Readonly<{
++  text: string;
++  direction: 'incoming' | 'outgoing';
++  messageId?: string;
++  conversationId?: string;
++  conversationTitle?: string;
++}>;
++
++export type LiaoTranslateResult = Readonly<{
++  ok: boolean;
++  translated?: string;
++  sourceLanguage?: string;
++  cached?: boolean;
++  // quota | network | server | unauthorized | timeout | disconnected |
++  // invalid | unavailable
++  error?: string;
++}>;
++
++export type LiaoBridgeApi = Readonly<{
++  getState: () => LiaoBridgeState;
++  subscribe: (listener: () => void) => () => void;
++  translate: (req: LiaoTranslateRequest) => Promise<LiaoTranslateResult>;
++}>;
++
++declare global {
++  // oxlint-disable-next-line typescript/consistent-type-definitions
++  interface Window {
++    LiaoBridge?: LiaoBridgeApi;
++  }
++}
++
++function isChinese(locale: string | undefined): boolean {
++  return (locale ?? '').toLowerCase().startsWith('zh');
++}
++
++export function liaoText(
++  locale: string | undefined,
++  zh: string,
++  en: string
++): string {
++  return isChinese(locale) ? zh : en;
++}
++
++export function liaoErrorText(
++  locale: string | undefined,
++  error: string | undefined
++): string {
++  switch (error) {
++    case 'quota':
++      return liaoText(locale, 'Liao 余额不足，请在 Liao 里充值', 'Liao balance is empty');
++    case 'unauthorized':
++      return liaoText(locale, '请先在 Liao 里登录', 'Please sign in to Liao');
++    case 'network':
++      return liaoText(locale, '网络连不上', 'No network');
++    case 'server':
++      return liaoText(locale, '服务器忙，请稍后再试', 'Server busy, try again later');
++    case 'timeout':
++      return liaoText(locale, '翻译超时', 'Translation timed out');
++    case 'disconnected':
++      return liaoText(locale, 'Liao 未连接', 'Liao is not connected');
++    default:
++      return liaoText(locale, '翻译暂时不可用', 'Translation unavailable');
++  }
++}
+diff --git a/ts/util/liaoBrand.std.ts b/ts/util/liaoBrand.std.ts
+new file mode 100644
+index 0000000..5129dfd
+--- /dev/null
++++ b/ts/util/liaoBrand.std.ts
+@@ -0,0 +1,31 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure is an unofficial build of Signal Desktop. Everything that names
++// the program lives here, so the rest of the upstream code stays untouched.
++// Nothing in this file is ever sent to the Signal servers: the version, the
++// user agent and the protocol stay exactly the same as the official app.
++
++export const LIAO_APP_NAME_ZH = 'Liao 安全聊';
++export const LIAO_APP_NAME_EN = 'Liao Secure';
++export const LIAO_SOURCE_URL = 'https://github.com/liao-app/liao-secure';
++
++function isChinese(locale: string | undefined): boolean {
++  return (locale ?? '').toLowerCase().startsWith('zh');
++}
++
++export function getLiaoAppName(locale: string | undefined): string {
++  return isChinese(locale) ? LIAO_APP_NAME_ZH : LIAO_APP_NAME_EN;
++}
++
++export function getLiaoUnofficialNotice(locale: string | undefined): string {
++  return isChinese(locale)
++    ? '基于 Signal 开源代码修改，不是 Signal 官方软件。'
++    : 'Based on the Signal open-source code. Not an official Signal app.';
++}
++
++export function getLiaoSourceLabel(locale: string | undefined): string {
++  return isChinese(locale)
++    ? '源代码（AGPLv3）'
++    : 'Source code (AGPLv3)';
++}
+diff --git a/ts/windows/main/start.preload.ts b/ts/windows/main/start.preload.ts
+index a9638bc..7e690fb 100644
+--- a/ts/windows/main/start.preload.ts
++++ b/ts/windows/main/start.preload.ts
+@@ -22,6 +22,8 @@ import '../preload.sandbox.ts';
+ import './phase2-dependencies.preload.ts';
+ import './phase3-post-signal.preload.ts';
+ import './phase4-test.preload.ts';
++// Liao Secure: window.LiaoBridge
++import '../../liao/bridge.preload.ts';
+ 
+ import type {
+   CdsLookupOptionsType,

@@ -1,0 +1,51 @@
+# The local link between Liao and Liao Secure
+
+Liao Secure never talks to Liao's servers and never sees the user's Liao sign-in. It asks Liao, running on the same computer, for translations. Liao signs in, picks the languages and charges the user exactly as for its other platforms.
+
+## Connection
+
+- Liao creates a named pipe that only the current Windows user can open, and a random one-time key, then starts `LiaoSecure.exe` with the environment variable
+
+  ```
+  LIAO_SECURE_BRIDGE=<pipe name>;<key>
+  ```
+
+  The key is not put on the command line, where other programs could read it. Liao Secure reads the variable once at start and removes it from its environment.
+- Without the variable Liao Secure is plain Signal: no translation UI at all.
+- While the pipe is not reachable it retries every 5 seconds; translation UI stays hidden and Enter sends as usual.
+
+## Messages
+
+One JSON object per line, UTF-8. Requests carry an `id`; the reply carries the same `id`.
+
+| Direction | `type` | Fields | Reply |
+|---|---|---|---|
+| Secure → Liao | `hello` | `key`, `bridgeVersion` (1), `signalVersion` | `{ id, ok: true, settings }` or `{ id, ok: false, error }` (then the pipe is closed) |
+| Secure → Liao | `translate` | `text`, `direction` (`incoming` = from the other side, into my language; `outgoing` = what I am about to send, into the other side's language), `conversationKey` (SHA-256 of the Signal conversation id, no names or numbers), `conversationTitle` (display only, may be empty) | `{ id, ok: true, translated, sourceLanguage? }` or `{ id, ok: false, error }` |
+| Secure → Liao | `unread` | `total` | none |
+| Liao → Secure | `settings` | `settings` | none |
+
+`settings`: `{ myLanguage, autoTranslateIncoming, composerTranslate, translateOwnMessages }`. `translateOwnMessages` is for testing in Note to Self only; Liao leaves it off.
+
+`error` values: `quota` (balance empty), `unauthorized` (not signed in to Liao), `network`, `server`, `timeout`, `unavailable`.
+
+Liao chooses the target language: for `outgoing` the "other side's language" set for that conversation in Liao (or detected), for `incoming` the user's language.
+
+## Limits
+
+- At most 4 translations in flight, 20 seconds each.
+- Incoming messages are translated only once their bubble is on screen, never the whole history.
+- Translations of incoming messages are cached in the account's data folder (`liao-translations.bin`), encrypted with the Windows user's key; reopening the chat does not translate or charge again.
+- Nothing is ever sent automatically: the first Enter translates, only the second Enter sends.
+
+## Testing without Liao
+
+`liao/dev/fake-bridge.mjs` is a stand-in that answers every translation with `【译】` + the text and charges nothing:
+
+```powershell
+node liao\dev\fake-bridge.mjs --own          # prints the LIAO_SECURE_BRIDGE value
+$env:LIAO_SECURE_BRIDGE = '<printed value>'
+.\LiaoSecure.exe --liao-data-dir=C:\somewhere\account1
+```
+
+`--fail=quota` makes every translation fail, to check that nothing is sent.

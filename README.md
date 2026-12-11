@@ -23,7 +23,12 @@ Not changed, on purpose:
 - What the Signal servers see: the version number, the user agent (`Signal-Desktop/<version> Windows …`), request headers, server addresses, keys, the protocol and the encryption are exactly those of the official release of the same version.
 - The message database and its encryption.
 
-Later steps (not in this version yet): showing translations under messages and translating text before sending, through Liao running on the same computer. Translation is always started by the user; nothing is sent automatically.
+Translation, through Liao running on the same computer (see [docs/liao-bridge.md](docs/liao-bridge.md)):
+
+- A translation line under the text of messages from the other side, only for bubbles that are on screen, cached and encrypted in the account's data folder.
+- In the message box, the first Enter replaces the text with its translation and shows the original above the box; the second Enter sends; Esc restores the original. If the translation fails, the text stays and nothing is sent.
+- The unread count is reported to Liao.
+- Without Liao (no `LIAO_SECURE_BRIDGE`, or Liao not running) it behaves exactly like Signal Desktop. Nothing is ever sent automatically.
 
 ## Files
 
@@ -35,6 +40,8 @@ Later steps (not in this version yet): showing translations under messages and t
 | `scripts/liao-icons.mjs` | Renders `liao/brand/*.svg` into the Windows icon, tray icons and splash logo |
 | `scripts/apply-and-build.ps1` | Fetch the release → apply patches → build → copy the program folder out |
 | `liao/brand/` | Liao Secure icon sources |
+| `liao/dev/fake-bridge.mjs` | Stand-in for Liao's local interface, for testing without Liao |
+| `docs/liao-bridge.md` | The local link between Liao and Liao Secure |
 
 ## Build (Windows)
 
