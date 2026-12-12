@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..fd1871b
+index 0000000..a2daede
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,843 @@
+@@ -0,0 +1,844 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -425,6 +425,7 @@ index 0000000..fd1871b
 +      type: 'translate',
 +      text,
 +      direction: req.direction === 'outgoing' ? 'outgoing' : 'incoming',
++      ...(req.own === true ? { own: true } : {}),
 +      conversationKey: conversationKey(req.conversationId),
 +      conversationTitle: req.conversationTitle ?? '',
 +    });
@@ -1764,10 +1765,10 @@ index 0000000..579cdf3
 +}
 diff --git a/ts/liao/LiaoMessageTranslation.dom.tsx b/ts/liao/LiaoMessageTranslation.dom.tsx
 new file mode 100644
-index 0000000..1fc9068
+index 0000000..54810e8
 --- /dev/null
 +++ b/ts/liao/LiaoMessageTranslation.dom.tsx
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,243 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -1784,6 +1785,7 @@ index 0000000..1fc9068
 +  liaoErrorText,
 +  liaoText,
 +  rememberShownTranslation,
++  sentOriginal,
 +} from './types.std.ts';
 +
 +const OFF: LiaoBridgeState = { status: 'off', settings: undefined };
@@ -1854,6 +1856,14 @@ index 0000000..1fc9068
 +      return undefined;
 +    }
 +    let cancelled = false;
++    // The message just sent from the box: what was typed, no request.
++    const typed =
++      direction === 'outgoing' ? sentOriginal(conversationId, text) : undefined;
++    if (typed) {
++      rememberShownTranslation(messageId, typed);
++      setResult({ ok: true, translated: typed });
++      return undefined;
++    }
 +    setResult('pending');
 +    window.LiaoBridge.translate({
 +      text,
@@ -1861,6 +1871,7 @@ index 0000000..1fc9068
 +      messageId,
 +      conversationId,
 +      conversationTitle,
++      own: direction === 'outgoing',
 +    }).then(
 +      r => {
 +        if (r.ok && typeof r.translated === 'string') {
@@ -1883,6 +1894,7 @@ index 0000000..1fc9068
 +    enabled,
 +    visible,
 +    text,
++    direction,
 +    messageId,
 +    conversationId,
 +    conversationTitle,
@@ -3899,10 +3911,10 @@ index 0000000..3592ebe
 +}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..eb18785
+index 0000000..b4d5bb2
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,559 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -3928,6 +3940,7 @@ index 0000000..eb18785
 +  liaoErrorText,
 +  liaoLanguageName,
 +  liaoText,
++  rememberSentOriginal,
 +} from './types.std.ts';
 +
 +type QuillLike = {
@@ -3967,6 +3980,7 @@ index 0000000..eb18785
 +type Applied = {
 +  conversationId: string | undefined;
 +  original: string;
++  translated: string;
 +  held: boolean;
 +  stop: () => void;
 +};
@@ -4086,7 +4100,11 @@ index 0000000..eb18785
 +      }
 +      return true;
 +    }
-+    // 2nd Enter: send what is in the box
++    // 2nd Enter: send what is in the box. Under the sent message Liao shows
++    // what was typed (only if the translation went out as Liao put it in).
++    if (sameDraft(entry.translated, text)) {
++      rememberSentOriginal(conversationId, text, entry.original);
++    }
 +    clearApplied(quill);
 +    return false;
 +  }
@@ -4138,6 +4156,7 @@ index 0000000..eb18785
 +        applied.set(quill, {
 +          conversationId,
 +          original: text,
++          translated: result.translated,
 +          held,
 +          stop: () => quill.off('text-change', onChange),
 +        });
@@ -4457,10 +4476,10 @@ index 0000000..eb18785
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..92bed53
+index 0000000..bfc9c4b
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,324 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4468,8 +4487,8 @@ index 0000000..92bed53
 +  myLanguage?: string;
 +  autoTranslateIncoming: boolean;
 +  composerTranslate: boolean;
-+  // Test only: also translate our own messages (Note to Self has no
-+  // incoming messages). Liao itself never turns this on.
++  // Our own messages get a line too, in our language (same as WhatsApp in
++  // Liao, 2026-12-13). The one just sent from the box shows what was typed.
 +  translateOwnMessages: boolean;
 +  // Liao's "show translations" switch for this account: off hides them.
 +  showTranslations: boolean;
@@ -4488,6 +4507,9 @@ index 0000000..92bed53
 +  messageId?: string;
 +  conversationId?: string;
 +  conversationTitle?: string;
++  // One of our own messages, put into our language: Liao must not learn the
++  // contact's language from it.
++  own?: boolean;
 +}>;
 +
 +export type LiaoTranslateResult = Readonly<{
@@ -4741,6 +4763,42 @@ index 0000000..92bed53
 +      shownTranslations.delete(oldest);
 +    }
 +  }
++}
++
++// What was typed in the box for a message Liao translated and the user just
++// sent: shown under that message as it is, no request (same as WhatsApp in
++// Liao, where the message you just sent shows what you typed).
++const SENT_LIMIT = 50;
++const sentOriginals = new Map<string, string>();
++
++function sentKey(conversationId: string | undefined, text: string): string {
++  return `${conversationId ?? ''}|${text.replace(/\s+/g, ' ').trim()}`;
++}
++
++export function rememberSentOriginal(
++  conversationId: string | undefined,
++  sent: string,
++  original: string
++): void {
++  if (!sent.trim() || !original.trim()) {
++    return;
++  }
++  const key = sentKey(conversationId, sent);
++  sentOriginals.delete(key);
++  sentOriginals.set(key, original.trim());
++  if (sentOriginals.size > SENT_LIMIT) {
++    const oldest = sentOriginals.keys().next().value;
++    if (oldest !== undefined) {
++      sentOriginals.delete(oldest);
++    }
++  }
++}
++
++export function sentOriginal(
++  conversationId: string | undefined,
++  text: string
++): string | undefined {
++  return sentOriginals.get(sentKey(conversationId, text));
 +}
 +
 +export function shownTranslation(messageId: string): string | undefined {
