@@ -21,8 +21,12 @@ One JSON object per line, UTF-8. Requests carry an `id`; the reply carries the s
 | Direction | `type` | Fields | Reply |
 |---|---|---|---|
 | Secure → Liao | `hello` | `key`, `bridgeVersion` (1), `signalVersion` | `{ id, ok: true, settings }` or `{ id, ok: false, error }` (then the pipe is closed) |
-| Secure → Liao | `translate` | `text`, `direction` (`incoming` = from the other side, into my language; `outgoing` = what I am about to send, into the other side's language), `conversationKey` (SHA-256 of the Signal conversation id, no names or numbers), `conversationTitle` (display only, may be empty) | `{ id, ok: true, translated, sourceLanguage?, targetLanguage }` or `{ id, ok: false, error }` |
+| Secure → Liao | `translate` | `text`, `direction` (`incoming` = from the other side, into my language; `outgoing` = what I am about to send, into the other side's language), `conversationKey` (SHA-256 of the Signal conversation id, no names or numbers), `conversationTitle` (display only, may be empty) | `{ id, ok: true, translated, sourceLanguage?, targetLanguage, check? }` or `{ id, ok: false, error }`. `check` (outgoing only): `{ text, hold }`, Liao's check before the text goes in the box; `hold` = the next Enter only answers the warning, the one after sends |
 | Secure → Liao | `setPeerLanguage` | `conversationKey`, `conversationTitle`, `language` (a code such as `en`, `pt-BR`) | `{ id, ok }` |
+| Secure → Liao | `backTranslate` | `translated` (the text now in the box) | `{ id, ok: true, line }` (one line ready to show, such as "AI 回译：…") or `{ id, ok: false, error }` (back-translation off in Liao, or it failed) |
+| Secure → Liao | `seeImage` | `messageKey` (Signal message id), `inbound`, `data` (jpeg, base64, at most 4 MB) | none: the result comes back as `enhancements` |
+| Secure → Liao | `transcribe` | `messageKey`, `mime` (`audio/wav`), `data` (base64, at most 8 MB), `seconds` | none: the result comes back as `enhancements` |
+| Liao → Secure | `enhancements` | `data`: `{ images?: { [messageKey]: state }, voices?: { [messageKey]: state } }`, where `state` is `{ state: "pending" | "failed" | "done", error?, ... }`. Images: `gist, category, summary, payment, translation, unsure`; voices: `transcript, translation, summary, tone` | none |
 | Secure → Liao | `unread` | `total` | none |
 | Secure → Liao | `status` | `signedIn` (true = Signal shows its chat list, false = the QR code page) | none |
 | Secure → Liao | `notify` | `chatKey` (same hash as `conversationKey`), `title` (chat name), `body` (start of the message, up to 500 characters), `isGroup` | none |
@@ -32,7 +36,7 @@ One JSON object per line, UTF-8. Requests carry an `id`; the reply carries the s
 | Liao → Secure | `request` | `rid` (Liao's own id), `op`, and the op's arguments (below) | Secure sends back `{ type: "result", rid, payload }` within 5 seconds, or nothing |
 | Secure → Liao | `result` | `rid`, `payload` | none |
 
-`settings`: `{ myLanguage, autoTranslateIncoming, composerTranslate, translateOwnMessages }`. `translateOwnMessages` is for testing in Note to Self only; Liao leaves it off.
+`settings`: `{ myLanguage, autoTranslateIncoming, composerTranslate, translateOwnMessages, showTranslations, translationColor }`. `showTranslations` false hides the translations under messages (Liao's per-account switch); `translationColor` is `#RRGGBB` or empty (Signal's own text colour). `translateOwnMessages` is for testing in Note to Self only; Liao leaves it off.
 
 `error` values: `quota` (balance empty), `unauthorized` (not signed in to Liao), `network`, `server`, `timeout`, `unavailable`, `invalid`, `no_language` (outgoing only: Liao does not know the other side's language yet).
 
@@ -44,7 +48,7 @@ Liao's sidebar (reply suggestions, phrases, "this person") reads the open chat a
 
 | `op` | Arguments | `payload` |
 |---|---|---|
-| `readChat` | none | `{ ok, conversation (chat hash), selected, direct, title, messages: [{ ref, direction: "inbound" or "outbound", observedAt, sentAt?, text }] }`: the last 30 text messages of the open chat, up to 4000 characters each and 60000 in all. With no chat open, `messages` is empty and `conversation` is `""` |
+| `readChat` | none | `{ ok, conversation (chat hash), selected, direct, title, messages: [{ ref, direction: "inbound" or "outbound", observedAt, sentAt?, text, translation? }] }` (`translation` = the translation Liao Secure showed under that message, so Liao can export it): the last 30 text messages of the open chat, up to 4000 characters each and 60000 in all. With no chat open, `messages` is empty and `conversation` is `""` |
 | `readComposer` | none | `{ present, editable, text }` |
 | `writeComposer` | `conversation` (chat hash), `text` | `{ placed: true }`, or `{ placed: false, reason: "not_open" }` if that chat is not the one open. The placed text counts as ready: the next Enter sends it as it is, without translating it again |
 | `releaseComposer` | `conversation` | `{ released }`: the placed text is no longer "ready", so the next Enter translates first |
@@ -56,7 +60,7 @@ Liao's broadcast panel sends one message to chats the user picked, only to chats
 | `op` | Arguments | `payload` |
 |---|---|---|
 | `status` | none | `{ ok, signedIn, online, socket, idleMs }`: `online` needs both a network and an open Signal server connection; `idleMs` is how long ago the user last typed, clicked or scrolled in this window (-1 if not since start), so Liao can wait while the user is using it. Only the gap is sent, never a clock time |
-| `listChats` | none | `{ ok, signedIn, online, chats: [{ key (chat hash), title, kind: "group", "person" or "self", isNumber, canPost, unread, archived }] }`: Note to Self and every chat with activity, most recent first, at most 3000. Listing also makes those hashes usable in the requests below |
+| `listChats` | none | `{ ok, signedIn, online, chats: [{ key (chat hash), title, kind: "group", "person" or "self", isNumber, canPost, unread, archived, activeAt, mine, preview }] }` (`activeAt` in ms, `mine` = the last message is mine, `preview` = Signal's preview line; Liao uses these for its "Today" list and keeps them on this computer): Note to Self and every chat with activity, most recent first, at most 3000. Listing also makes those hashes usable in the requests below |
 | `openChat` | `conversation` | `{ opened }` |
 | `send` | `conversation`, `text`, `images?` (up to 3 `{ name, mime, data (base64) }`, JPEG/PNG/WebP/GIF, 15 MB each; the text is the caption under them) | `{ sent: true, messageId, state, total, sentCount, failedCount, pendingCount }`, or `{ sent: false, touched, reason }`. `touched: false` means nothing was added to the chat. Reasons: `not_signed_in`, `offline`, `not_found`, `unknown_chat`, `empty`, `left_group`, `blocked`, `admin_only`, `too_long`, `expired`, `cannot_post`, `safety_number_changed` (the user confirms that in Signal; it is never confirmed for them), `image_failed` |
 | `sendStatus` | `messageId` | `{ state: "pending", "sent", "failed", "partly_sent" or "unknown", total, sentCount, failedCount, pendingCount }`, read from Signal's own per-recipient send state. "sent" means the Signal server accepted it for every recipient |
@@ -79,7 +83,8 @@ Liao passes the account's proxy as `HTTPS_PROXY` (Signal's own network only read
 ## Limits
 
 - At most 4 translations in flight, 20 seconds each.
-- A line from Liao Secure to Liao may be up to 4 MB once connected (the chat list); before the key check, 64 KB.
+- A line from Liao Secure to Liao may be up to 12 MB once connected (a voice message to transcribe); before the key check, 64 KB.
+- Pictures and voice messages are sent to Liao only when the user presses "看图" / "转文字" under that message, never on their own.
 - Incoming messages are translated only once their bubble is on screen, never the whole history.
 - Translations of incoming messages are cached in the account's data folder (`liao-translations.bin`), encrypted with the Windows user's key; reopening the chat does not translate or charge again.
 - Nothing translated is ever sent automatically: the first Enter translates, only the second Enter sends. (Only when no language is known does the first Enter send, and then it sends exactly what was typed.)
