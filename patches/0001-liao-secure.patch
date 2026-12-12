@@ -1,6 +1,6 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..75c8bae
+index 0000000..56c4371
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
 @@ -0,0 +1,857 @@
@@ -805,7 +805,7 @@ index 0000000..75c8bae
 +      event.sender !== rendererContents ||
 +      state.status !== 'connected' ||
 +      typeof value?.panel !== 'string' ||
-+      !/^(phrases|ai|suggestions|judgement)$/.test(value.panel) ||
++      !/^(phrases|ai|suggestions|judgement|composer)$/.test(value.panel) ||
 +      typeof value.action !== 'string' ||
 +      !/^[a-z-]{1,20}$/.test(value.action)
 +    ) {
@@ -2864,10 +2864,10 @@ index 0000000..5478335
 +}
 diff --git a/ts/liao/composerPanels.dom.tsx b/ts/liao/composerPanels.dom.tsx
 new file mode 100644
-index 0000000..c456cc6
+index 0000000..9b47e93
 --- /dev/null
 +++ b/ts/liao/composerPanels.dom.tsx
-@@ -0,0 +1,1117 @@
+@@ -0,0 +1,1122 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -2980,6 +2980,11 @@ index 0000000..c456cc6
 +  focused: boolean
 +): void {
 +  const switched = conversationId !== local.conversationId;
++  // The box was emptied by hand: Liao takes back "已翻译 · 再按回车发送"
++  // (WhatsApp's page reports the same).
++  if (!switched && local.draft.trim() && !draft.trim()) {
++    window.LiaoBridge?.runPanelAction({ panel: 'composer', action: 'cleared' });
++  }
 +  const startedPhrase =
 +    draft.trimStart().startsWith('/') &&
 +    !local.draft.trimStart().startsWith('/');
@@ -3987,10 +3992,10 @@ index 0000000..c456cc6
 +}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..a4e2e5d
+index 0000000..2453c8f
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,563 @@
+@@ -0,0 +1,564 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4166,6 +4171,7 @@ index 0000000..a4e2e5d
 +    sameDraft(placed.text, text)
 +  ) {
 +    // Liao put this in, already in the other side's language: send it.
++    window.LiaoBridge?.runPanelAction({ panel: 'composer', action: 'sent' });
 +    return false;
 +  }
 +
@@ -4556,10 +4562,10 @@ index 0000000..a4e2e5d
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..bfc9c4b
+index 0000000..b43e371
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,359 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4658,7 +4664,7 @@ index 0000000..bfc9c4b
 +}>;
 +
 +export type LiaoPanelAction = Readonly<{
-+  panel: 'phrases' | 'ai' | 'suggestions' | 'judgement';
++  panel: 'phrases' | 'ai' | 'suggestions' | 'judgement' | 'composer';
 +  action: string;
 +  text?: string;
 +  index?: number;
@@ -4848,8 +4854,42 @@ index 0000000..bfc9c4b
 +// What was typed in the box for a message Liao translated and the user just
 +// sent: shown under that message as it is, no request (same as WhatsApp in
 +// Liao, where the message you just sent shows what you typed).
-+const SENT_LIMIT = 50;
-+const sentOriginals = new Map<string, string>();
++// Kept in this profile's local storage, so it is still there after Liao
++// Secure restarts (WhatsApp in Liao keeps it too). Only on this computer.
++const SENT_LIMIT = 200;
++const SENT_STORE = 'liao.sentOriginals.v1';
++const sentOriginals = new Map<string, string>(loadSentOriginals());
++
++function loadSentOriginals(): Array<[string, string]> {
++  try {
++    if (typeof localStorage === 'undefined') {
++      return [];
++    }
++    const raw: unknown = JSON.parse(localStorage.getItem(SENT_STORE) ?? '[]');
++    return Array.isArray(raw)
++      ? raw
++          .filter(
++            (pair): pair is [string, string] =>
++              Array.isArray(pair) &&
++              typeof pair[0] === 'string' &&
++              typeof pair[1] === 'string'
++          )
++          .slice(-SENT_LIMIT)
++      : [];
++  } catch {
++    return [];
++  }
++}
++
++function saveSentOriginals(): void {
++  try {
++    if (typeof localStorage !== 'undefined') {
++      localStorage.setItem(SENT_STORE, JSON.stringify([...sentOriginals]));
++    }
++  } catch {
++    // full or unavailable: it only lasts until restart then
++  }
++}
 +
 +function sentKey(conversationId: string | undefined, text: string): string {
 +  return `${conversationId ?? ''}|${text.replace(/\s+/g, ' ').trim()}`;
@@ -4872,6 +4912,7 @@ index 0000000..bfc9c4b
 +      sentOriginals.delete(oldest);
 +    }
 +  }
++  saveSentOriginals();
 +}
 +
 +export function sentOriginal(
