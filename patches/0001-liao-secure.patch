@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..5260cbe
+index 0000000..c77c629
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,780 @@
+@@ -0,0 +1,805 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -189,6 +189,20 @@ index 0000000..5260cbe
 +  ) {
 +    if (rendererContents && !rendererContents.isDestroyed()) {
 +      rendererContents.send('liao-bridge:enhancements', message.data);
++    }
++  } else if (message.type === 'quit') {
++    // Liao puts this account to sleep or quits: shut down the normal way
++    // (the database is closed cleanly), not by being killed.
++    log.info('liao bridge: quit requested by Liao');
++    app.quit();
++  } else if (message.type === 'composerHint') {
++    // The lines Liao shows above WhatsApp's input box ("输入翻译关着 · 打开",
++    // "翻成X · 不对点这里换"…): same lines, drawn above Signal's box.
++    if (rendererContents && !rendererContents.isDestroyed()) {
++      rendererContents.send(
++        'liao-bridge:composer-hint',
++        message.data && typeof message.data === 'object' ? message.data : {}
++      );
 +    }
 +  } else if (
 +    message.type === 'openChat' &&
@@ -748,6 +762,17 @@ index 0000000..5260cbe
 +          : '',
 +    });
 +  });
++  ipcMain.on('liao-bridge:hint-action', (event, action: unknown) => {
++    if (
++      event.sender !== rendererContents ||
++      state.status !== 'connected' ||
++      typeof action !== 'string' ||
++      !/^[a-z-]{1,40}$/.test(action)
++    ) {
++      return;
++    }
++    send({ type: 'hintAction', action });
++  });
 +  ipcMain.handle('liao-bridge:notify', (_event, req: LiaoNotifyRequest) =>
 +    notify(req)
 +  );
@@ -785,7 +810,7 @@ index 0000000..5260cbe
 +  }
 +}
 diff --git a/app/main.main.ts b/app/main.main.ts
-index e8cfc1d..704a860 100644
+index e8cfc1d..4d62501 100644
 --- a/app/main.main.ts
 +++ b/app/main.main.ts
 @@ -39,6 +39,12 @@ import type {
@@ -801,7 +826,20 @@ index e8cfc1d..704a860 100644
  import * as GlobalErrors from './global_errors.main.ts';
  import { setup as setupCrashReports } from './crashReports.main.ts';
  import { setup as setupSpellChecker } from './spell_check.main.ts';
-@@ -779,6 +785,16 @@ async function createWindow() {
+@@ -584,7 +590,11 @@ async function handleCommonWindowEvents(window: BrowserWindow) {
+   if (
+     !DISABLE_SCREEN_SECURITY &&
+     isContentProtectionSupported(OS) &&
+-    (contentProtection ?? isContentProtectionEnabledByDefault(OS, os.release()))
++    (contentProtection ??
++      // Liao: when Liao hosts us, screenshots are part of normal chatting, so
++      // screen security is off unless the user turned it on themselves.
++      (!isHostedByLiao() &&
++        isContentProtectionEnabledByDefault(OS, os.release())))
+   ) {
+     window.once('ready-to-show', async () => {
+       window.setContentProtection(true);
+@@ -779,6 +789,16 @@ async function createWindow() {
      }
    }
  
@@ -818,7 +856,7 @@ index e8cfc1d..704a860 100644
    log.info('Initializing BrowserWindow config:', windowOptions);
  
    // Create the browser window.
-@@ -913,6 +929,16 @@ async function createWindow() {
+@@ -913,6 +933,17 @@ async function createWindow() {
      // Prevent the shutdown
      e.preventDefault();
  
@@ -826,8 +864,9 @@ index e8cfc1d..704a860 100644
 +    // hide the window. Hidden by Signal itself, the docked window stops
 +    // drawing (Liao shows it again from outside, which Chromium does not see):
 +    // the chat list froze and new messages never appeared. Liao ends this
-+    // process itself when it quits or puts the account to sleep.
-+    if (isHostedByLiao()) {
++    // process itself when it quits or puts the account to sleep. A real quit
++    // (Liao asked us to, see liao_bridge 'quit') still runs the shutdown below.
++    if (isHostedByLiao() && !windowState.shouldQuit()) {
 +      log.info('close event: ignored, the window belongs to Liao');
 +      return;
 +    }
@@ -835,7 +874,7 @@ index e8cfc1d..704a860 100644
      // Disable media playback
      mainWindow.webContents.send('set-media-playback-disabled', true);
  
-@@ -2222,7 +2248,11 @@ async function getDefaultLoginItemSettings(): Promise<Settings> {
+@@ -2222,7 +2253,11 @@ async function getDefaultLoginItemSettings(): Promise<Settings> {
  
  // Signal doesn't really use media keys so we set this switch here to unblock
  // them so that other apps can use them if they need to.
@@ -848,7 +887,7 @@ index e8cfc1d..704a860 100644
    'disable-features'
  )}`;
  app.commandLine.appendSwitch('disable-features', featuresToDisable);
-@@ -2254,6 +2284,8 @@ electronProtocol.registerSchemesAsPrivileged([
+@@ -2254,6 +2289,8 @@ electronProtocol.registerSchemesAsPrivileged([
  // Some APIs can only be used after this event occurs.
  let ready = false;
  app.on('ready', async () => {
@@ -857,7 +896,7 @@ index e8cfc1d..704a860 100644
    dns.setFallback(await getDNSFallback());
    if (DISABLE_IPV6) {
      dns.setIPv6Enabled(false);
-@@ -2315,7 +2347,8 @@ app.on('ready', async () => {
+@@ -2315,7 +2352,8 @@ app.on('ready', async () => {
  
      ephemeralConfig.set('system-tray-setting', newValue);
  
@@ -867,7 +906,7 @@ index e8cfc1d..704a860 100644
        log.info('app.ready: enabling open at login');
        app.setLoginItemSettings({
          ...(await getDefaultLoginItemSettings()),
-@@ -2338,7 +2371,8 @@ app.on('ready', async () => {
+@@ -2338,7 +2376,8 @@ app.on('ready', async () => {
      systemTraySettingCache.set(systemTraySetting);
  
      if (systemTrayService) {
@@ -877,7 +916,7 @@ index e8cfc1d..704a860 100644
        systemTrayService.setEnabled(isEnabled);
      }
  
-@@ -2554,8 +2588,10 @@ app.on('ready', async () => {
+@@ -2554,8 +2593,10 @@ app.on('ready', async () => {
      i18n: getResolvedMessagesLocale().i18n,
    });
    systemTrayService.setMainWindow(mainWindow);
@@ -889,7 +928,7 @@ index e8cfc1d..704a860 100644
    );
  
    await ensureFilePermissions([
-@@ -2819,27 +2855,13 @@ app.on(
+@@ -2819,27 +2860,13 @@ app.on(
    }
  );
  
@@ -921,7 +960,7 @@ index e8cfc1d..704a860 100644
  });
  
  ipc.on('remove-setup-menu-items', () => {
-@@ -3011,7 +3033,7 @@ ipc.on('get-config', async event => {
+@@ -3011,7 +3038,7 @@ ipc.on('get-config', async event => {
    const theme = await getResolvedThemeSetting();
  
    const parsed = safeParseLoose(rendererConfigSchema, {
@@ -930,6 +969,14 @@ index e8cfc1d..704a860 100644
      resolvedTranslationsLocale: getResolvedMessagesLocale().name,
      resolvedTranslationsLocaleDirection: getResolvedMessagesLocale().direction,
      hourCyclePreference: getResolvedMessagesLocale().hourCyclePreference,
+@@ -3041,6 +3068,7 @@ ipc.on('get-config', async event => {
+     dnsFallback: await getDNSFallback(),
+     disableIPv6: DISABLE_IPV6,
+     disableScreenSecurity: DISABLE_SCREEN_SECURITY,
++    liaoHosted: isHostedByLiao(),
+     nodeVersion: process.versions.node,
+     hostname: os.hostname(),
+     osRelease: os.release(),
 diff --git a/app/startup_config.main.ts b/app/startup_config.main.ts
 index 9bfb58e..ad9b1e8 100644
 --- a/app/startup_config.main.ts
@@ -1839,10 +1886,10 @@ index 0000000..1fc9068
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..a78a1f7
+index 0000000..fb1d5c6
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,413 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -1859,6 +1906,7 @@ index 0000000..a78a1f7
 +  LiaoComposerAccess,
 +  LiaoEnhancement,
 +  LiaoEnhancements,
++  LiaoHintLine,
 +  LiaoImageRequest,
 +  LiaoNotifyRequest,
 +  LiaoPeerLanguageRequest,
@@ -2178,6 +2226,34 @@ index 0000000..a78a1f7
 +  }
 +});
 +
++// Liao's lines above the input box (same ones WhatsApp gets). Empty = none.
++let hintLines: ReadonlyArray<LiaoHintLine> = [];
++const hintListeners = new Set<() => void>();
++
++ipcRenderer.on('liao-bridge:composer-hint', (_event, data: unknown) => {
++  const raw = (data as { lines?: unknown } | undefined)?.lines;
++  const next: Array<LiaoHintLine> = [];
++  if (Array.isArray(raw)) {
++    for (const item of raw.slice(0, 6)) {
++      const text = (item as { text?: unknown })?.text;
++      if (typeof text !== 'string' || !text) {
++        continue;
++      }
++      const tone = (item as { tone?: unknown }).tone;
++      const action = (item as { action?: unknown }).action;
++      next.push({
++        text: text.slice(0, 300),
++        tone: typeof tone === 'string' ? tone : 'secondary',
++        ...(typeof action === 'string' && action ? { action } : {}),
++      });
++    }
++  }
++  hintLines = next;
++  for (const listener of hintListeners) {
++    listener();
++  }
++});
++
 +const api: LiaoBridgeApi = {
 +  getState: () => state,
 +  subscribe: listener => {
@@ -2198,6 +2274,16 @@ index 0000000..a78a1f7
 +    ipcRenderer.invoke('liao-bridge:see-image', req),
 +  transcribe: (req: LiaoVoiceRequest): Promise<boolean> =>
 +    ipcRenderer.invoke('liao-bridge:transcribe', req),
++  getHintLines: () => hintLines,
++  subscribeHintLines: listener => {
++    hintListeners.add(listener);
++    return () => {
++      hintListeners.delete(listener);
++    };
++  },
++  runHintAction: (action: string) => {
++    ipcRenderer.send('liao-bridge:hint-action', action);
++  },
 +  getEnhancements: () => enhancements,
 +  subscribeEnhancements: listener => {
 +    enhancementListeners.add(listener);
@@ -2605,10 +2691,10 @@ index 0000000..5478335
 +}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..dd91626
+index 0000000..eb18785
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,552 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -2629,8 +2715,8 @@ index 0000000..dd91626
 +import { useSyncExternalStore } from 'react';
 +import type { JSX } from 'react';
 +
++import type { LiaoHintLine } from './types.std.ts';
 +import {
-+  LIAO_PEER_LANGUAGES,
 +  liaoErrorText,
 +  liaoLanguageName,
 +  liaoText,
@@ -2927,8 +3013,9 @@ index 0000000..dd91626
 +  locale: string | undefined;
 +}>): JSX.Element | null {
 +  const current = useSyncExternalStore(subscribe, () => hint);
++  const liaoLines = useSyncExternalStore(subscribeHintLines, getHintLines);
 +  if (!current || current.conversationId !== conversationId) {
-+    return null;
++    return <LiaoHintLines lines={liaoLines} />;
 +  }
 +
 +  let text: string;
@@ -2936,16 +3023,9 @@ index 0000000..dd91626
 +  let back: string | undefined;
 +  let picker: JSX.Element | null = null;
 +  if (current.kind === 'nolang' || current.kind === 'applied') {
-+    picker = (
-+      <LiaoPeerLanguagePicker
-+        conversationId={current.conversationId}
-+        conversationTitle={current.conversationTitle}
-+        locale={locale}
-+        value={
-+          current.kind === 'applied' ? current.targetLanguage : current.picked
-+        }
-+      />
-+    );
++    // The contact's language is changed in one place, Liao's top bar (same as
++    // WhatsApp); this only opens it.
++    picker = <LiaoChangeLanguageLink locale={locale} />;
 +  }
 +  if (current.kind === 'nolang') {
 +    text = current.picked
@@ -3065,69 +3145,114 @@ index 0000000..dd91626
 +  );
 +}
 +
-+function LiaoPeerLanguagePicker({
-+  conversationId,
-+  conversationTitle,
++const NO_HINT_LINES: ReadonlyArray<LiaoHintLine> = [];
++
++function subscribeHintLines(listener: () => void): () => void {
++  return window.LiaoBridge?.subscribeHintLines(listener) ?? (() => undefined);
++}
++
++function getHintLines(): ReadonlyArray<LiaoHintLine> {
++  return liaoConnected()
++    ? (window.LiaoBridge?.getHintLines() ?? NO_HINT_LINES)
++    : NO_HINT_LINES;
++}
++
++// Only while Liao is connected: otherwise the lines are stale.
++function liaoConnected(): boolean {
++  return window.LiaoBridge?.getState().status === 'connected';
++}
++
++const LIAO_LINK_STYLE = {
++  background: 'none',
++  border: 'none',
++  padding: 0,
++  font: 'inherit',
++  color: 'var(--color-accent-primary, #2c6bed)',
++  cursor: 'pointer',
++  textAlign: 'start',
++  flexShrink: 0,
++} as const;
++
++function LiaoChangeLanguageLink({
 +  locale,
-+  value,
-+}: Readonly<{
-+  conversationId: string | undefined;
-+  conversationTitle: string | undefined;
-+  locale: string | undefined;
-+  value: string | undefined;
-+}>): JSX.Element {
-+  const known = LIAO_PEER_LANGUAGES.find(
-+    l =>
-+      value !== undefined &&
-+      l.code.toLowerCase().split('-')[0] === value.toLowerCase().split('-')[0]
-+  );
++}: Readonly<{ locale: string | undefined }>): JSX.Element {
 +  return (
-+    <select
-+      className="LiaoPeerLanguagePicker"
-+      aria-label={liaoText(locale, '对方语言', 'Contact language')}
-+      value={known?.code ?? ''}
-+      onChange={event => {
-+        const language = event.target.value;
-+        if (!language || !window.LiaoBridge) {
-+          return;
-+        }
-+        window.LiaoBridge.setPeerLanguage({
-+          conversationId,
-+          conversationTitle,
-+          language,
-+        }).then(
-+          ok => {
-+            if (ok) {
-+              setHint({
-+                kind: 'nolang',
-+                conversationId,
-+                conversationTitle,
-+                picked: language,
-+              });
-+            }
-+          },
-+          () => undefined
-+        );
-+      }}
-+      style={{ fontSize: '12px', flexShrink: 0 }}
++    <button
++      type="button"
++      className="LiaoChangeLanguageLink"
++      style={LIAO_LINK_STYLE}
++      onClick={() => window.LiaoBridge?.runHintAction('change-language')}
 +    >
-+      <option value="" disabled>
-+        {liaoText(locale, '选择', 'Choose')}
-+      </option>
-+      {LIAO_PEER_LANGUAGES.map(l => (
-+        <option key={l.code} value={l.code}>
-+          {liaoText(locale, l.zh, l.en)}
-+        </option>
-+      ))}
-+    </select>
++      {liaoText(locale, '换对方语言', 'Change contact language')}
++    </button>
++  );
++}
++
++// Liao's lines above the box when Signal has nothing of its own to say: the
++// same ones WhatsApp shows ("输入翻译关着 · 打开", "翻成X · 不对点这里换").
++// A line with an action is a link; Liao does the action.
++function LiaoHintLines({
++  lines,
++}: Readonly<{ lines: ReadonlyArray<LiaoHintLine> }>): JSX.Element | null {
++  if (lines.length === 0) {
++    return null;
++  }
++  return (
++    <div
++      className="LiaoComposerHintLines"
++      data-liao-hint="liao"
++      style={{
++        display: 'flex',
++        flexDirection: 'column',
++        gap: '2px',
++        padding: '4px 12px',
++        fontSize: '12px',
++      }}
++    >
++      {lines.map((line, index) => {
++        // An action-tone line with no action is "对方…… · 帮我回" (same as
++        // on WhatsApp): clicking asks Liao's sidebar for replies.
++        const action =
++          line.action ?? (line.tone === 'action' ? 'liao-reply' : undefined);
++        return action ? (
++          <button
++            // eslint-disable-next-line react/no-array-index-key
++            key={index}
++            type="button"
++            dir="auto"
++            className="LiaoComposerHintAction"
++            style={LIAO_LINK_STYLE}
++            onClick={() => window.LiaoBridge?.runHintAction(action)}
++          >
++            {line.text}
++          </button>
++        ) : (
++          <div
++            // eslint-disable-next-line react/no-array-index-key
++            key={index}
++            dir="auto"
++            style={{
++              opacity: line.tone === 'primary' ? 0.85 : 0.7,
++              color: line.tone === 'caution' ? '#d9822b' : undefined,
++              whiteSpace: 'nowrap',
++              overflow: 'hidden',
++              textOverflow: 'ellipsis',
++            }}
++            title={line.text}
++          >
++            {line.text}
++          </div>
++        );
++      })}
++    </div>
 +  );
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..448eea1
+index 0000000..a345813
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,263 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -3189,6 +3314,13 @@ index 0000000..448eea1
 +  seeImage: (req: LiaoImageRequest) => Promise<boolean>;
 +  transcribe: (req: LiaoVoiceRequest) => Promise<boolean>;
 +  // Results Liao pushed for pictures and voice messages, by message id.
++  // Liao's own lines above the input box, the same ones it shows above
++  // WhatsApp's ("输入翻译关着 · 打开", "翻成X · 不对点这里换"). A line with an
++  // action is clickable: runHintAction sends it back and Liao does it (turn
++  // input translation on, open its top-bar language list…).
++  getHintLines: () => ReadonlyArray<LiaoHintLine>;
++  subscribeHintLines: (listener: () => void) => () => void;
++  runHintAction: (action: string) => void;
 +  getEnhancements: () => LiaoEnhancements;
 +  subscribeEnhancements: (listener: () => void) => () => void;
 +  // Liao asked to open a chat (its notification was clicked).
@@ -3198,6 +3330,13 @@ index 0000000..448eea1
 +  // The message box of the open chat, registered by the composer, so Liao's
 +  // sidebar can read it and put a suggested reply into it (never sends).
 +  setComposerAccess: (access: LiaoComposerAccess | undefined) => void;
++}>;
++
++export type LiaoHintLine = Readonly<{
++  text: string;
++  // primary | secondary | caution | action
++  tone: string;
++  action?: string;
 +}>;
 +
 +export type LiaoImageRequest = Readonly<{
@@ -3441,6 +3580,38 @@ index ff12b28..4715424 100644
      switch (type) {
        case NotificationType.Message:
        case NotificationType.Reaction: {
+diff --git a/ts/types/RendererConfig.std.ts b/ts/types/RendererConfig.std.ts
+index 5ce3369..fcb151a 100644
+--- a/ts/types/RendererConfig.std.ts
++++ b/ts/types/RendererConfig.std.ts
+@@ -37,6 +37,7 @@ export const rendererConfigSchema = z.object({
+   devTools: z.boolean(),
+   disableIPv6: z.boolean(),
+   disableScreenSecurity: z.boolean(),
++  liaoHosted: z.boolean().optional(),
+   dnsFallback: DNSFallbackSchema,
+   environment: environmentSchema,
+   isMockTestEnvironment: z.boolean(),
+diff --git a/ts/util/createIPCEvents.preload.ts b/ts/util/createIPCEvents.preload.ts
+index 577f3f5..0f40aef 100644
+--- a/ts/util/createIPCEvents.preload.ts
++++ b/ts/util/createIPCEvents.preload.ts
+@@ -211,10 +211,11 @@ export function createIPCEvents(
+       return (
+         !window.SignalContext.config.disableScreenSecurity &&
+         ((await getEphemeralSetting('contentProtection')) ??
+-          Settings.isContentProtectionEnabledByDefault(
+-            OS,
+-            window.SignalContext.config.osRelease
+-          ))
++          (!window.SignalContext.config.liaoHosted &&
++            Settings.isContentProtectionEnabledByDefault(
++              OS,
++              window.SignalContext.config.osRelease
++            )))
+       );
+     },
+     setContentProtection: async (value: boolean) => {
 diff --git a/ts/util/liaoBrand.std.ts b/ts/util/liaoBrand.std.ts
 new file mode 100644
 index 0000000..5129dfd
