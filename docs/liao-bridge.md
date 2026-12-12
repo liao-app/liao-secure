@@ -40,7 +40,7 @@ Liao chooses the target language: for `incoming` the user's language; for `outgo
 
 ## Requests from Liao
 
-Liao's sidebar (reply suggestions, phrases, "this person") reads the open chat and fills the message box through `request`. Liao Secure never sends anything because of a request: placing text only fills the box, and the user still presses Enter.
+Liao's sidebar (reply suggestions, phrases, "this person") reads the open chat and fills the message box through `request`. Placing text only fills the box, and the user still presses Enter. The only requests that send are the broadcast ones below, which run when the user starts a broadcast in Liao.
 
 | `op` | Arguments | `payload` |
 |---|---|---|
@@ -48,6 +48,23 @@ Liao's sidebar (reply suggestions, phrases, "this person") reads the open chat a
 | `readComposer` | none | `{ present, editable, text }` |
 | `writeComposer` | `conversation` (chat hash), `text` | `{ placed: true }`, or `{ placed: false, reason: "not_open" }` if that chat is not the one open. The placed text counts as ready: the next Enter sends it as it is, without translating it again |
 | `releaseComposer` | `conversation` | `{ released }`: the placed text is no longer "ready", so the next Enter translates first |
+
+### Broadcast requests
+
+Liao's broadcast panel sends one message to chats the user picked, only to chats this number already has (groups it is in, people it has talked to). These requests do what a user's own click does, through Signal's own code: every check Signal makes before sending (left group, blocked, safety number changed, expired build, too long) still applies, and a refused message is reported, never forced. Liao decides pacing and limits; Liao Secure does one thing per request and reports exactly what happened.
+
+| `op` | Arguments | `payload` |
+|---|---|---|
+| `status` | none | `{ ok, signedIn, online, socket }` |
+| `listChats` | none | `{ ok, signedIn, online, chats: [{ key (chat hash), title, kind: "group", "person" or "self", isNumber, canPost, unread, archived }] }`: Note to Self and every chat with activity, most recent first, at most 3000. Listing also makes those hashes usable in the requests below |
+| `openChat` | `conversation` | `{ opened }` |
+| `send` | `conversation`, `text`, `images?` (up to 3 `{ name, mime, data (base64) }`, JPEG/PNG/WebP/GIF, 15 MB each; the text is the caption under them) | `{ sent: true, messageId, state, total, sentCount, failedCount, pendingCount }`, or `{ sent: false, touched, reason }`. `touched: false` means nothing was added to the chat. Reasons: `not_signed_in`, `offline`, `not_found`, `unknown_chat`, `empty`, `left_group`, `blocked`, `admin_only`, `too_long`, `expired`, `cannot_post`, `safety_number_changed` (the user confirms that in Signal; it is never confirmed for them), `image_failed` |
+| `sendStatus` | `messageId` | `{ state: "pending", "sent", "failed", "partly_sent" or "unknown", total, sentCount, failedCount, pendingCount }`, read from Signal's own per-recipient send state. "sent" means the Signal server accepted it for every recipient |
+| `markRead` | `conversation` | `{ done, wasUnread }`; sends read receipts the way opening the chat does |
+| `markAllRead` | none | `{ done, marked }` |
+| `leaveGroup` | `conversation` | `{ done, already? }` |
+
+Sleep and wake are done by Liao: it closes Liao Secure for that account and starts it again (hidden when the account is not on screen).
 
 An unknown `op` answers `{ ok: false, reason: "unknown_op" }`.
 
@@ -62,6 +79,7 @@ Liao passes the account's proxy as `HTTPS_PROXY` (Signal's own network only read
 ## Limits
 
 - At most 4 translations in flight, 20 seconds each.
+- A line from Liao Secure to Liao may be up to 4 MB once connected (the chat list); before the key check, 64 KB.
 - Incoming messages are translated only once their bubble is on screen, never the whole history.
 - Translations of incoming messages are cached in the account's data folder (`liao-translations.bin`), encrypted with the Windows user's key; reopening the chat does not translate or charge again.
 - Nothing translated is ever sent automatically: the first Enter translates, only the second Enter sends. (Only when no language is known does the first Enter send, and then it sends exactly what was typed.)

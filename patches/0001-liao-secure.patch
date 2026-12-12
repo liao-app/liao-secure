@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..22d40cf
+index 0000000..2141091
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,681 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -44,6 +44,7 @@ index 0000000..22d40cf
 +const REQUEST_TIMEOUT_MS = 20000;
 +const MAX_IN_FLIGHT = 4;
 +const CACHE_LIMIT = 5000;
++const MAX_LINE_CHARS = 64 * 1024 * 1024;
 +
 +// Read once and remove, so the key never reaches any child process.
 +const rawBridge = process.env.LIAO_SECURE_BRIDGE;
@@ -169,10 +170,16 @@ index 0000000..22d40cf
 +    return;
 +  }
 +  if (message.type === 'settings') {
-+    setState({ status: state.status, settings: readSettings(message.settings) });
++    setState({
++      status: state.status,
++      settings: readSettings(message.settings),
++    });
 +  } else if (message.type === 'request' && typeof message.rid === 'string') {
 +    forwardRequest(message);
-+  } else if (message.type === 'openChat' && typeof message.chatKey === 'string') {
++  } else if (
++    message.type === 'openChat' &&
++    typeof message.chatKey === 'string'
++  ) {
 +    const conversationId = notifiedChats.get(message.chatKey);
 +    if (conversationId) {
 +      for (const contents of webContents.getAllWebContents()) {
@@ -238,6 +245,12 @@ index 0000000..22d40cf
 +        onLine(line);
 +      }
 +      newline = lineBuffer.indexOf('\n');
++    }
++    // 3 pictures of a broadcast travel inline (base64); anything far bigger
++    // than that is not from Liao.
++    if (lineBuffer.length > MAX_LINE_CHARS) {
++      log.warn('dropping an oversized line from Liao');
++      lineBuffer = '';
 +    }
 +  });
 +
@@ -313,7 +326,10 @@ index 0000000..22d40cf
 +    return undefined;
 +  }
 +  const lang = state.settings?.myLanguage ?? '';
-+  const textHash = createHash('sha256').update(req.text).digest('hex').slice(0, 16);
++  const textHash = createHash('sha256')
++    .update(req.text)
++    .digest('hex')
++    .slice(0, 16);
 +  return `${req.messageId}|${lang}|${textHash}`;
 +}
 +
@@ -465,7 +481,36 @@ index 0000000..22d40cf
 +// message box). The renderer answers; conversation ids become the same hash
 +// Liao already knows from translations before anything leaves this process.
 +const RENDERER_TIMEOUT_MS = 5000;
-+const OPS = new Set(['readChat', 'readComposer', 'writeComposer', 'releaseComposer']);
++// 2026-12-12: the broadcast panel's requests (ts/liao/broadcast.preload.ts).
++// Sending with pictures and leaving a group talk to the Signal server, so
++// they get longer before Liao is told "timeout".
++const OP_TIMEOUT_MS: Record<string, number> = {
++  readChat: RENDERER_TIMEOUT_MS,
++  readComposer: RENDERER_TIMEOUT_MS,
++  writeComposer: RENDERER_TIMEOUT_MS,
++  releaseComposer: RENDERER_TIMEOUT_MS,
++  status: RENDERER_TIMEOUT_MS,
++  listChats: 15000,
++  openChat: RENDERER_TIMEOUT_MS,
++  send: 60000,
++  sendStatus: RENDERER_TIMEOUT_MS,
++  markRead: 15000,
++  markAllRead: 60000,
++  leaveGroup: 30000,
++};
++const OPS = new Set(Object.keys(OP_TIMEOUT_MS));
++// Ops that name a chat: Liao gives the chat key it learned from us.
++const CHAT_OPS = new Set([
++  'writeComposer',
++  'releaseComposer',
++  'openChat',
++  'send',
++  'markRead',
++  'leaveGroup',
++]);
++// Every chat key handed out by listChats, so the panel can pick any of them
++// (the notification map above only keeps the latest 500).
++const listedChats = new Map<string, string>();
 +const requests = new Map<string, ReturnType<typeof setTimeout>>();
 +let rendererContents: Electron.WebContents | undefined;
 +
@@ -497,7 +542,11 @@ index 0000000..22d40cf
 +  const rid = String(message.rid).slice(0, 64);
 +  const op = typeof message.op === 'string' ? message.op : '';
 +  if (!OPS.has(op) || requests.size > 16) {
-+    send({ type: 'result', rid, payload: { ok: false, reason: 'unsupported' } });
++    send({
++      type: 'result',
++      rid,
++      payload: { ok: false, reason: 'unsupported' },
++    });
 +    return;
 +  }
 +  const contents = rendererContents;
@@ -506,13 +555,22 @@ index 0000000..22d40cf
 +    return;
 +  }
 +  let conversationId: string | undefined;
-+  if (op === 'writeComposer' || op === 'releaseComposer') {
-+    conversationId =
-+      typeof message.conversation === 'string'
-+        ? notifiedChats.get(message.conversation)
-+        : undefined;
++  if (CHAT_OPS.has(op)) {
++    const key =
++      typeof message.conversation === 'string' ? message.conversation : '';
++    conversationId = notifiedChats.get(key) ?? listedChats.get(key);
 +    if (!conversationId) {
-+      send({ type: 'result', rid, payload: { placed: false, reason: 'unknown_chat' } });
++      send({
++        type: 'result',
++        rid,
++        payload: {
++          ok: false,
++          placed: false,
++          sent: false,
++          touched: false,
++          reason: 'unknown_chat',
++        },
++      });
 +      return;
 +    }
 +  }
@@ -521,26 +579,62 @@ index 0000000..22d40cf
 +    setTimeout(() => {
 +      requests.delete(rid);
 +      send({ type: 'result', rid, payload: { ok: false, reason: 'timeout' } });
-+    }, RENDERER_TIMEOUT_MS)
++    }, OP_TIMEOUT_MS[op] ?? RENDERER_TIMEOUT_MS)
 +  );
 +  contents.send('liao-bridge:request', {
 +    rid,
 +    op,
 +    conversationId,
 +    text: typeof message.text === 'string' ? message.text : undefined,
++    images:
++      op === 'send' && Array.isArray(message.images)
++        ? message.images.slice(0, 3)
++        : undefined,
++    messageId:
++      typeof message.messageId === 'string'
++        ? message.messageId.slice(0, 64)
++        : undefined,
++  });
++}
++
++// listChats answers with Signal conversation ids; Liao only ever sees the
++// same hashed chat keys it already gets from translations.
++function hashChatList(payload: Record<string, unknown>): void {
++  if (!Array.isArray(payload.chats)) {
++    return;
++  }
++  listedChats.clear();
++  payload.chats = payload.chats.map((chat: Record<string, unknown>) => {
++    const { conversationId, activeAt: _activeAt, ...rest } = chat ?? {};
++    const id = typeof conversationId === 'string' ? conversationId : '';
++    const key = id ? conversationKey(id) : '';
++    if (id) {
++      listedChats.set(key, id);
++    }
++    return { key, ...rest };
 +  });
 +}
 +
 +function onRendererResult(result: { rid?: unknown; payload?: unknown }): void {
-+  if (typeof result?.rid !== 'string' || !result.payload || typeof result.payload !== 'object') {
++  if (
++    typeof result?.rid !== 'string' ||
++    !result.payload ||
++    typeof result.payload !== 'object'
++  ) {
 +    return;
 +  }
 +  const payload = { ...(result.payload as Record<string, unknown>) };
++  hashChatList(payload);
 +  if ('conversationId' in payload) {
-+    const id = typeof payload.conversationId === 'string' ? payload.conversationId : '';
++    const id =
++      typeof payload.conversationId === 'string' ? payload.conversationId : '';
 +    delete payload.conversationId;
 +    payload.conversation = id ? rememberChat(id) : '';
-+    if (id && Array.isArray(payload.messages) && payload.messages.length === 0) {
++    if (
++      id &&
++      Array.isArray(payload.messages) &&
++      payload.messages.length === 0
++    ) {
 +      // A chat is open but has no text yet: Liao still learns which chat it is.
 +      payload.openEmptyChat = payload.conversation;
 +    }
@@ -560,7 +654,10 @@ index 0000000..22d40cf
 +    }
 +    send({
 +      type: 'chatChanged',
-+      chatKey: typeof conversationId === 'string' && conversationId ? rememberChat(conversationId) : '',
++      chatKey:
++        typeof conversationId === 'string' && conversationId
++          ? rememberChat(conversationId)
++          : '',
 +    });
 +  });
 +  ipcMain.handle('liao-bridge:notify', (_event, req: LiaoNotifyRequest) =>
@@ -574,9 +671,8 @@ index 0000000..22d40cf
 +    }
 +  });
 +  ipcMain.handle('liao-bridge:state', () => state);
-+  ipcMain.handle(
-+    'liao-bridge:translate',
-+    (_event, req: LiaoTranslateRequest) => translate(req)
++  ipcMain.handle('liao-bridge:translate', (_event, req: LiaoTranslateRequest) =>
++    translate(req)
 +  );
 +  ipcMain.handle(
 +    'liao-bridge:set-peer-language',
@@ -1142,16 +1238,18 @@ index 0000000..5819c46
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..4eec1bb
+index 0000000..55907db
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,313 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
 +// Liao Secure: renderer side of the Liao link (see app/liao_bridge.main.ts).
 +
 +import { ipcRenderer } from 'electron';
++
++import * as broadcast from './broadcast.preload.ts';
 +
 +import type {
 +  LiaoBridgeApi,
@@ -1220,9 +1318,11 @@ index 0000000..4eec1bb
 +  if (!state || !conversationId) {
 +    return { ok: true, conversationId: '', selected: '', messages: [] };
 +  }
-+  const conversation = state.conversations?.conversationLookup?.[conversationId];
++  const conversation =
++    state.conversations?.conversationLookup?.[conversationId];
 +  const ids: ReadonlyArray<string> =
-+    state.conversations?.messagesByConversation?.[conversationId]?.messageIds ?? [];
++    state.conversations?.messagesByConversation?.[conversationId]?.messageIds ??
++    [];
 +  const lookup = state.conversations?.messagesLookup ?? {};
 +  const now = new Date().toISOString();
 +  const messages: Array<Record<string, unknown>> = [];
@@ -1276,7 +1376,10 @@ index 0000000..4eec1bb
 +  return { present: true, editable: true, text: composer.getText() };
 +}
 +
-+function writeComposer(conversationId: unknown, text: unknown): Record<string, unknown> {
++function writeComposer(
++  conversationId: unknown,
++  text: unknown
++): Record<string, unknown> {
 +  const store = window.reduxStore as ReduxLike | undefined;
 +  const open = store ? selectedConversationId(store) : undefined;
 +  if (
@@ -1296,42 +1399,84 @@ index 0000000..4eec1bb
 +}
 +
 +function releaseComposer(conversationId: unknown): Record<string, unknown> {
-+  if (!composer || typeof conversationId !== 'string' || composer.conversationId !== conversationId) {
++  if (
++    !composer ||
++    typeof conversationId !== 'string' ||
++    composer.conversationId !== conversationId
++  ) {
 +    return { released: false };
 +  }
 +  composer.markReady(undefined);
 +  return { released: true };
 +}
 +
-+ipcRenderer.on(
-+  'liao-bridge:request',
-+  (_event, request: { rid?: unknown; op?: unknown; conversationId?: unknown; text?: unknown }) => {
-+    let payload: Record<string, unknown>;
-+    try {
-+      if (request.op === 'readChat') {
-+        payload = readChat();
-+      } else if (request.op === 'readComposer') {
-+        payload = readComposer();
-+      } else if (request.op === 'writeComposer') {
-+        payload = writeComposer(request.conversationId, request.text);
-+      } else if (request.op === 'releaseComposer') {
-+        payload = releaseComposer(request.conversationId);
-+      } else {
-+        payload = { ok: false, reason: 'unknown_op' };
-+      }
-+    } catch {
-+      payload = { ok: false, reason: 'failed' };
-+    }
-+    ipcRenderer.send('liao-bridge:result', { rid: request.rid, payload });
++type BridgeRequest = {
++  rid?: unknown;
++  op?: unknown;
++  conversationId?: unknown;
++  text?: unknown;
++  images?: unknown;
++  messageId?: unknown;
++};
++
++async function handleRequest(
++  request: BridgeRequest
++): Promise<Record<string, unknown>> {
++  const id =
++    typeof request.conversationId === 'string' ? request.conversationId : '';
++  switch (request.op) {
++    case 'readChat':
++      return readChat();
++    case 'readComposer':
++      return readComposer();
++    case 'writeComposer':
++      return writeComposer(request.conversationId, request.text);
++    case 'releaseComposer':
++      return releaseComposer(request.conversationId);
++    // 2026-12-12: Liao's broadcast panel (see broadcast.preload.ts).
++    case 'status':
++      return broadcast.readStatus();
++    case 'listChats':
++      return broadcast.listChats();
++    case 'openChat':
++      return broadcast.openChat(id);
++    case 'send':
++      return broadcast.sendMessage(id, request.text, request.images);
++    case 'sendStatus':
++      return typeof request.messageId === 'string'
++        ? broadcast.readSendState(request.messageId)
++        : { state: 'unknown' };
++    case 'markRead':
++      return broadcast.markRead(id);
++    case 'markAllRead':
++      return broadcast.markAllRead();
++    case 'leaveGroup':
++      return broadcast.leaveGroup(id);
++    default:
++      return { ok: false, reason: 'unknown_op' };
 +  }
-+);
++}
++
++ipcRenderer.on('liao-bridge:request', (_event, request: BridgeRequest) => {
++  handleRequest(request).then(
++    payload =>
++      ipcRenderer.send('liao-bridge:result', { rid: request.rid, payload }),
++    () =>
++      ipcRenderer.send('liao-bridge:result', {
++        rid: request.rid,
++        payload: { ok: false, reason: 'failed' },
++      })
++  );
++});
 +
 +// Tell Liao when the open chat changes or a new message arrives in it, so
 +// the sidebar reads it again (instead of Liao asking every second).
 +let lastChatSignature: string | undefined;
 +let chatTimer: ReturnType<typeof setTimeout> | undefined;
 +function watchOpenChat(): void {
-+  const store = window.reduxStore as (ReduxLike & { subscribe: (l: () => void) => void }) | undefined;
++  const store = window.reduxStore as
++    | (ReduxLike & { subscribe: (l: () => void) => void })
++    | undefined;
 +  if (!store) {
 +    setTimeout(watchOpenChat, 1000);
 +    return;
@@ -1339,9 +1484,14 @@ index 0000000..4eec1bb
 +  store.subscribe(() => {
 +    const id = selectedConversationId(store);
 +    const ids = id
-+      ? store.getState()?.conversations?.messagesByConversation?.[id]?.messageIds
++      ? store.getState()?.conversations?.messagesByConversation?.[id]
++          ?.messageIds
 +      : undefined;
-+    const signature = [id ?? '', ids?.length ?? 0, ids?.[ids.length - 1] ?? ''].join('|');
++    const signature = [
++      id ?? '',
++      ids?.length ?? 0,
++      ids?.[ids.length - 1] ?? '',
++    ].join('|');
 +    if (signature === lastChatSignature) {
 +      return;
 +    }
@@ -1405,6 +1555,351 @@ index 0000000..4eec1bb
 +};
 +
 +window.LiaoBridge = api;
+diff --git a/ts/liao/broadcast.preload.ts b/ts/liao/broadcast.preload.ts
+new file mode 100644
+index 0000000..9a860b4
+--- /dev/null
++++ b/ts/liao/broadcast.preload.ts
+@@ -0,0 +1,339 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure: what Liao's broadcast panel asks this program to do over the
++// Liao link (see app/liao_bridge.main.ts). Each one is something the user
++// could do by hand in Signal; we call Signal's own code for it:
++//   listChats   – the groups we are in and the people we have chatted with
++//                 (only chats that already exist; never looks anyone up)
++//   openChat    – show one chat
++//   send        – one message (text, optionally up to 3 pictures with the
++//                 text as caption) through Signal's normal send path
++//   sendStatus  – what the Signal server said about that message
++//   markRead / markAllRead / leaveGroup
++//   status      – signed in, online
++// Nothing here skips a safety check: a chat with a changed safety number,
++// a group we were removed from or a blocked chat is reported back and left
++// alone, exactly like the Send button would refuse it.
++
++import { v4 as generateUuid } from 'uuid';
++
++import { DataReader } from '../sql/Client.dom.ts';
++import { processAttachment } from '../util/processAttachment.preload.ts';
++import { promoteDraftAttachment } from '../util/promoteDraftAttachment.preload.ts';
++import { shouldShowInvalidMessageToast } from '../util/shouldShowInvalidMessageToast.dom.ts';
++import { ToastType } from '../types/Toast.std.ts';
++import type { AttachmentType } from '../types/Attachment.std.ts';
++
++const MAX_IMAGES = 3;
++const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
++const MAX_TEXT = 4000;
++const MAX_CHATS = 3000;
++const IMAGE_TYPES = new Set([
++  'image/jpeg',
++  'image/png',
++  'image/webp',
++  'image/gif',
++]);
++
++type Payload = Record<string, unknown>;
++type ReduxLike = { getState: () => any };
++
++function store(): ReduxLike | undefined {
++  return window.reduxStore as ReduxLike | undefined;
++}
++
++export function readStatus(): Payload {
++  const state = store()?.getState();
++  const signedIn = String(state?.app?.appView ?? '') === 'Inbox';
++  const network = state?.network ?? {};
++  const socket =
++    typeof network.socketStatus === 'string' ? network.socketStatus : '';
++  // Online = Windows has a network AND Signal's server connection is open.
++  // A closed connection would leave a message pending until it times out;
++  // refusing up front lets Liao retry it later.
++  return {
++    ok: true,
++    signedIn,
++    online: network.isOnline !== false && (socket === '' || socket === 'OPEN'),
++    socket,
++  };
++}
++
++function looksLikeNumber(title: string): boolean {
++  const digits = (title.match(/\d/g) ?? []).length;
++  return digits >= 6 && digits * 2 >= title.replace(/\s/g, '').length;
++}
++
++// Why a chat cannot take a message right now ('' = it can).
++function postProblem(conversationId: string, text?: string): string {
++  const model = window.ConversationController.get(conversationId);
++  if (!model) {
++    return 'not_found';
++  }
++  const attributes = model.attributes;
++  if (model.isGroupV1AndDisabled()) {
++    return 'left_group';
++  }
++  const toast = shouldShowInvalidMessageToast(attributes, text);
++  if (toast) {
++    switch (toast.toastType) {
++      case ToastType.LeftGroup:
++        return 'left_group';
++      case ToastType.Blocked:
++      case ToastType.BlockedGroup:
++        return 'blocked';
++      case ToastType.MessageBodyTooLong:
++        return 'too_long';
++      case ToastType.Expired:
++      case ToastType.UnsupportedOS:
++        return 'expired';
++      default:
++        return 'cannot_post';
++    }
++  }
++  if (
++    attributes.type === 'group' &&
++    attributes.announcementsOnly &&
++    !model.areWeAdmin()
++  ) {
++    return 'admin_only';
++  }
++  return '';
++}
++
++export function listChats(): Payload {
++  const state = store()?.getState();
++  const status = readStatus();
++  if (!state || status.signedIn !== true) {
++    return { ...status, chats: [] };
++  }
++  const lookup: Record<string, any> =
++    state.conversations?.conversationLookup ?? {};
++  const chats: Array<Payload> = [];
++  for (const c of Object.values(lookup)) {
++    if (!c || typeof c.id !== 'string') {
++      continue;
++    }
++    const isGroup = c.type === 'group';
++    const isMe = c.isMe === true;
++    // Only chats that already exist: a group we are (or were) in, or a person
++    // with a conversation in the list. Contacts never messaged are left out.
++    if (!isMe && !(Number(c.activeAt) > 0)) {
++      continue;
++    }
++    const title = String(c.title ?? '').trim();
++    chats.push({
++      conversationId: c.id,
++      title: title.slice(0, 200),
++      kind: isMe ? 'self' : isGroup ? 'group' : 'person',
++      isNumber: !isGroup && !isMe && looksLikeNumber(title),
++      canPost: postProblem(c.id) === '',
++      unread:
++        Math.max(0, Number(c.unreadCount) || 0) + (c.markedUnread ? 1 : 0),
++      archived: c.isArchived === true,
++      activeAt: Number(c.activeAt) || 0,
++    });
++  }
++  chats.sort((a, b) => Number(b.activeAt) - Number(a.activeAt));
++  return { ...status, chats: chats.slice(0, MAX_CHATS) };
++}
++
++export function openChat(conversationId: string): Payload {
++  if (!window.ConversationController.get(conversationId)) {
++    return { opened: false, reason: 'not_found' };
++  }
++  window.reduxActions?.conversations?.showConversation({ conversationId });
++  return { opened: true };
++}
++
++type IncomingImage = { name?: unknown; mime?: unknown; data?: unknown };
++
++async function toAttachments(
++  images: ReadonlyArray<IncomingImage>
++): Promise<Array<AttachmentType> | string> {
++  const result: Array<AttachmentType> = [];
++  for (const image of images.slice(0, MAX_IMAGES)) {
++    const mime = typeof image.mime === 'string' ? image.mime.toLowerCase() : '';
++    const data = typeof image.data === 'string' ? image.data : '';
++    if (!IMAGE_TYPES.has(mime) || !data) {
++      return 'image_failed';
++    }
++    const bytes = Buffer.from(data, 'base64');
++    if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) {
++      return 'image_failed';
++    }
++    const name =
++      typeof image.name === 'string' && image.name
++        ? image.name.slice(0, 120)
++        : 'image';
++    const file = new File([new Uint8Array(bytes)], name, { type: mime });
++    const draft = await processAttachment(file, {
++      generateScreenshot: false,
++      flags: null,
++      clientUuid: generateUuid(),
++    });
++    const attachment = draft ? await promoteDraftAttachment(draft) : undefined;
++    if (!attachment) {
++      return 'image_failed';
++    }
++    result.push(attachment);
++  }
++  return result;
++}
++
++export async function sendMessage(
++  conversationId: string,
++  text: unknown,
++  images: unknown
++): Promise<Payload> {
++  const status = readStatus();
++  if (status.signedIn !== true) {
++    return { sent: false, touched: false, reason: 'not_signed_in' };
++  }
++  if (status.online !== true) {
++    return { sent: false, touched: false, reason: 'offline' };
++  }
++  const model = window.ConversationController.get(conversationId);
++  if (!model) {
++    return { sent: false, touched: false, reason: 'not_found' };
++  }
++  const body = typeof text === 'string' ? text.trim().slice(0, MAX_TEXT) : '';
++  const list = Array.isArray(images) ? (images as Array<IncomingImage>) : [];
++  if (!body && list.length === 0) {
++    return { sent: false, touched: false, reason: 'empty' };
++  }
++  const problem = postProblem(conversationId, body);
++  if (problem) {
++    return { sent: false, touched: false, reason: problem };
++  }
++  // A changed or unverified safety number: Signal asks the user before
++  // sending. We never answer that question for them.
++  await model.updateVerified?.().catch(() => undefined);
++  if (model.getUnverified().length > 0 || model.getUntrusted().length > 0) {
++    return { sent: false, touched: false, reason: 'safety_number_changed' };
++  }
++  const attachments = list.length > 0 ? await toAttachments(list) : [];
++  if (typeof attachments === 'string') {
++    return { sent: false, touched: false, reason: attachments };
++  }
++  const message = await model.enqueueMessageForSend(
++    { body: body || undefined, attachments },
++    { dontClearDraft: true }
++  );
++  if (!message?.id) {
++    return { sent: false, touched: true, reason: 'not_queued' };
++  }
++  return { sent: true, messageId: message.id, ...readSendState(message.id) };
++}
++
++// What the server said about one of our messages: pending while any
++// recipient is still pending; sent once every recipient got it (or more:
++// delivered, read); failed if any recipient failed and none is pending.
++export function readSendState(messageId: string): Payload {
++  const attributes = window.MessageCache?.getById(messageId)?.attributes;
++  if (!attributes) {
++    return { state: 'unknown' };
++  }
++  const ourId = window.ConversationController.getOurConversationId?.();
++  const states = Object.entries(
++    attributes.sendStateByConversationId ?? {}
++  ) as Array<[string, { status?: string }]>;
++  const others = states.filter(([id]) => id !== ourId);
++  const counted = others.length > 0 ? others : states;
++  let pending = 0;
++  let failed = 0;
++  let sent = 0;
++  for (const [, s] of counted) {
++    const v = String(s?.status ?? '');
++    if (v === 'Pending') {
++      pending += 1;
++    } else if (v === 'Failed') {
++      failed += 1;
++    } else if (
++      v === 'Sent' ||
++      v === 'Delivered' ||
++      v === 'Read' ||
++      v === 'Viewed'
++    ) {
++      sent += 1;
++    }
++  }
++  const errors = Array.isArray(attributes.errors)
++    ? attributes.errors.length
++    : 0;
++  const total = counted.length;
++  let state: string;
++  if (pending > 0) {
++    state = 'pending';
++  } else if (failed > 0 || (errors > 0 && sent === 0)) {
++    state = sent > 0 ? 'partly_sent' : 'failed';
++  } else if (total === 0 || sent > 0) {
++    // Note to Self has no other recipient: Signal marks it sent locally.
++    state = 'sent';
++  } else {
++    state = 'pending';
++  }
++  return {
++    state,
++    total,
++    sentCount: sent,
++    failedCount: failed,
++    pendingCount: pending,
++  };
++}
++
++export async function markRead(conversationId: string): Promise<Payload> {
++  const model = window.ConversationController.get(conversationId);
++  if (!model) {
++    return { done: false, reason: 'not_found' };
++  }
++  const attributes = model.attributes;
++  const wasUnread =
++    (Number(attributes.unreadCount) || 0) > 0 ||
++    attributes.markedUnread === true;
++  model.setMarkedUnread(false);
++  const last = await DataReader.getLastConversationMessage({ conversationId });
++  if (last) {
++    // The chat-list action only works while the window is in front; this is
++    // the call underneath it, which also sends read receipts (as by hand).
++    await model.markRead(
++      { received_at: last.received_at, sent_at: last.sent_at },
++      { sendReadReceipts: true }
++    );
++  }
++  return { done: true, wasUnread };
++}
++
++export async function markAllRead(): Promise<Payload> {
++  const lookup: Record<string, any> =
++    store()?.getState()?.conversations?.conversationLookup ?? {};
++  let marked = 0;
++  for (const c of Object.values(lookup)) {
++    if (
++      c &&
++      typeof c.id === 'string' &&
++      ((Number(c.unreadCount) || 0) > 0 || c.markedUnread)
++    ) {
++      const r = await markRead(c.id);
++      if (r.done === true) {
++        marked += 1;
++      }
++    }
++  }
++  return { done: true, marked };
++}
++
++export async function leaveGroup(conversationId: string): Promise<Payload> {
++  const model = window.ConversationController.get(conversationId);
++  if (!model || model.attributes.type !== 'group') {
++    return { done: false, reason: 'not_found' };
++  }
++  if (model.attributes.left === true) {
++    return { done: true, already: true };
++  }
++  await model.leaveGroupV2();
++  const leftNow: boolean =
++    window.ConversationController.get(conversationId)?.attributes.left === true;
++  return { done: leftNow };
++}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
 index 0000000..f819304
