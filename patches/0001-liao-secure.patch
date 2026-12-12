@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..c77c629
+index 0000000..fd1871b
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,805 @@
+@@ -0,0 +1,843 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -203,6 +203,22 @@ index 0000000..c77c629
 +        'liao-bridge:composer-hint',
 +        message.data && typeof message.data === 'object' ? message.data : {}
 +      );
++    }
++  } else if (message.type === 'composerPanel') {
++    // "/" phrases, ✨ ask AI, reply suggestions, the read of the chat: the
++    // same data Liao gives WhatsApp's page, drawn around Signal's box.
++    if (
++      rendererContents &&
++      !rendererContents.isDestroyed() &&
++      typeof message.panel === 'string'
++    ) {
++      rendererContents.send('liao-bridge:composer-panel', {
++        panel: message.panel,
++        data:
++          message.data && typeof message.data === 'object'
++            ? message.data
++            : null,
++      });
 +    }
 +  } else if (
 +    message.type === 'openChat' &&
@@ -773,6 +789,28 @@ index 0000000..c77c629
 +    }
 +    send({ type: 'hintAction', action });
 +  });
++  ipcMain.on('liao-bridge:panel-action', (event, action: unknown) => {
++    const value = action as
++      | { panel?: unknown; action?: unknown; text?: unknown; index?: unknown }
++      | undefined;
++    if (
++      event.sender !== rendererContents ||
++      state.status !== 'connected' ||
++      typeof value?.panel !== 'string' ||
++      !/^(phrases|ai|suggestions|judgement)$/.test(value.panel) ||
++      typeof value.action !== 'string' ||
++      !/^[a-z-]{1,20}$/.test(value.action)
++    ) {
++      return;
++    }
++    send({
++      type: 'panelAction',
++      panel: value.panel,
++      action: value.action,
++      ...(typeof value.text === 'string' ? { text: value.text.slice(0, 500) } : {}),
++      ...(Number.isSafeInteger(value.index) ? { index: value.index } : {}),
++    });
++  });
 +  ipcMain.handle('liao-bridge:notify', (_event, req: LiaoNotifyRequest) =>
 +    notify(req)
 +  );
@@ -1079,10 +1117,10 @@ index b6a56d0..f7b3aa0 100644
      </>
    );
 diff --git a/ts/components/CompositionInput.dom.tsx b/ts/components/CompositionInput.dom.tsx
-index a7a8921..0b62f67 100644
+index a7a8921..9140ab6 100644
 --- a/ts/components/CompositionInput.dom.tsx
 +++ b/ts/components/CompositionInput.dom.tsx
-@@ -94,6 +94,12 @@ import { tw } from '../axo/tw.dom.tsx';
+@@ -94,6 +94,18 @@ import { tw } from '../axo/tw.dom.tsx';
  import type { Emoji } from '../axo/emoji.std.ts';
  import { RecoveryKeyPasteWarning } from './RecoveryKeyPasteWarning.dom.tsx';
  import { mergeProps, useFocusVisible, useFocusWithin } from 'react-aria';
@@ -1092,10 +1130,16 @@ index a7a8921..0b62f67 100644
 +  liaoHandleEscape,
 +  liaoRegisterComposer,
 +} from '../liao/composerTranslate.dom.tsx';
++import {
++  LiaoComposerPanels,
++  LiaoJudgementCard,
++  liaoComposerChanged,
++  liaoPhraseKey,
++} from '../liao/composerPanels.dom.tsx';
  
  const log = createLogger('CompositionInput');
  
-@@ -378,6 +384,22 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -378,6 +390,22 @@ export function CompositionInput(props: Props): ReactElement {
      []
    );
  
@@ -1118,7 +1162,7 @@ index a7a8921..0b62f67 100644
    const submit = useCallback(() => {
      const timestamp = Date.now();
      const quill = quillRef.current;
-@@ -408,6 +430,34 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -408,6 +436,34 @@ export function CompositionInput(props: Props): ReactElement {
      return quillRef.current?.hasFocus() ?? false;
    }, []);
  
@@ -1153,7 +1197,7 @@ index a7a8921..0b62f67 100644
    useImperativeHandle(inputApi, () => {
      return {
        focus,
-@@ -415,9 +465,9 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -415,9 +471,9 @@ export function CompositionInput(props: Props): ReactElement {
        insertEmoji,
        setContents,
        reset,
@@ -1165,7 +1209,16 @@ index a7a8921..0b62f67 100644
  
    useEffect(() => {
      propsRef.current = props;
-@@ -527,7 +577,8 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -523,11 +579,17 @@ export function CompositionInput(props: Props): ReactElement {
+       return false;
+     }
+ 
++    // Liao Secure: Enter in the "/" phrase list puts the phrase in the box.
++    if (liaoPhraseKey('enter')) {
++      return false;
++    }
++
+     if (propsRef.current.large) {
        return true;
      }
  
@@ -1175,10 +1228,15 @@ index a7a8921..0b62f67 100644
  
      return false;
    };
-@@ -582,6 +633,13 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -582,6 +644,18 @@ export function CompositionInput(props: Props): ReactElement {
        }
      }
  
++    // Liao Secure: Esc closes the "/" phrase list first
++    if (liaoPhraseKey('escape')) {
++      return false;
++    }
++
 +    // Liao Secure: Esc restores the text from before the translation
 +    if (
 +      liaoHandleEscape(quill, liaoText => setContents(liaoText, undefined, true))
@@ -1189,10 +1247,68 @@ index a7a8921..0b62f67 100644
      return true;
    };
  
-@@ -1081,6 +1139,10 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -669,6 +743,13 @@ export function CompositionInput(props: Props): ReactElement {
+ 
+     const { text, bodyRanges } = getTextAndRanges();
+ 
++    // Liao Secure: the "/" phrase list follows what is typed.
++    liaoComposerChanged(
++      propsRef.current.conversationId ?? undefined,
++      text,
++      quill?.hasFocus() ?? false
++    );
++
+     if (quill !== undefined) {
+       // This is pretty ugly, but it seems that Chromium tries to replicate the computed
+       // style of removed DOM elements. 100% reproducible by selecting formatted lines and
+@@ -749,10 +830,19 @@ export function CompositionInput(props: Props): ReactElement {
+       return;
+     }
+ 
++    function liaoReport(focused: boolean) {
++      liaoComposerChanged(
++        propsRef.current.conversationId ?? undefined,
++        quillRef.current?.getText().replace(/\n$/, '') ?? '',
++        focused
++      );
++    }
+     function handleFocus() {
++      liaoReport(true);
+       onFocus?.();
+     }
+     function handleBlur() {
++      liaoReport(false);
+       onBlur?.();
+     }
+ 
+@@ -879,6 +969,15 @@ export function CompositionInput(props: Props): ReactElement {
+                   key: 'Escape',
+                   handler: () => callbacksRef.current.onEscape(),
+                 },
++                // Liao Secure: ↑↓ choose in the "/" phrase list
++                LiaoPhraseUp: {
++                  key: 'ArrowUp',
++                  handler: () => !liaoPhraseKey('up'),
++                },
++                LiaoPhraseDown: {
++                  key: 'ArrowDown',
++                  handler: () => !liaoPhraseKey('down'),
++                },
+                 Backspace: {
+                   key: 'Backspace',
+                   // We want to be called no matter the state of these keys
+@@ -1081,6 +1180,18 @@ export function CompositionInput(props: Props): ReactElement {
            onClose={() => onCloseLinkPreview?.(conversationId)}
          />
        )}
++      <LiaoComposerPanels
++        conversationId={conversationId ?? undefined}
++        locale={i18n.getLocale()}
++      />
++      <LiaoJudgementCard
++        conversationId={conversationId ?? undefined}
++        locale={i18n.getLocale()}
++      />
 +      <LiaoComposerHint
 +        conversationId={conversationId ?? undefined}
 +        locale={i18n.getLocale()}
@@ -1886,10 +2002,10 @@ index 0000000..1fc9068
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..fb1d5c6
+index 0000000..1c07849
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,445 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -1907,6 +2023,8 @@ index 0000000..fb1d5c6
 +  LiaoEnhancement,
 +  LiaoEnhancements,
 +  LiaoHintLine,
++  LiaoPanelAction,
++  LiaoPanels,
 +  LiaoImageRequest,
 +  LiaoNotifyRequest,
 +  LiaoPeerLanguageRequest,
@@ -2228,7 +2346,25 @@ index 0000000..fb1d5c6
 +
 +// Liao's lines above the input box (same ones WhatsApp gets). Empty = none.
 +let hintLines: ReadonlyArray<LiaoHintLine> = [];
++let hintDictate = false;
 +const hintListeners = new Set<() => void>();
++
++// The pieces Liao draws around WhatsApp's box, by name; null = hidden.
++const PANEL_NAMES = new Set(['phrases', 'ai', 'suggestions', 'judgement']);
++let panels: LiaoPanels = {};
++const panelListeners = new Set<() => void>();
++
++ipcRenderer.on('liao-bridge:composer-panel', (_event, message: unknown) => {
++  const panel = (message as { panel?: unknown } | undefined)?.panel;
++  if (typeof panel !== 'string' || !PANEL_NAMES.has(panel)) {
++    return;
++  }
++  const data = (message as { data?: unknown }).data;
++  panels = { ...panels, [panel]: data ?? undefined };
++  for (const listener of panelListeners) {
++    listener();
++  }
++});
 +
 +ipcRenderer.on('liao-bridge:composer-hint', (_event, data: unknown) => {
 +  const raw = (data as { lines?: unknown } | undefined)?.lines;
@@ -2249,6 +2385,7 @@ index 0000000..fb1d5c6
 +    }
 +  }
 +  hintLines = next;
++  hintDictate = (data as { dictate?: unknown } | undefined)?.dictate === true;
 +  for (const listener of hintListeners) {
 +    listener();
 +  }
@@ -2283,6 +2420,17 @@ index 0000000..fb1d5c6
 +  },
 +  runHintAction: (action: string) => {
 +    ipcRenderer.send('liao-bridge:hint-action', action);
++  },
++  getDictate: () => hintDictate,
++  getPanels: () => panels,
++  subscribePanels: listener => {
++    panelListeners.add(listener);
++    return () => {
++      panelListeners.delete(listener);
++    };
++  },
++  runPanelAction: (action: LiaoPanelAction) => {
++    ipcRenderer.send('liao-bridge:panel-action', action);
 +  },
 +  getEnhancements: () => enhancements,
 +  subscribeEnhancements: listener => {
@@ -2688,6 +2836,1066 @@ index 0000000..5478335
 +  const leftNow: boolean =
 +    window.ConversationController.get(conversationId)?.attributes.left === true;
 +  return { done: leftNow };
++}
+diff --git a/ts/liao/composerPanels.dom.tsx b/ts/liao/composerPanels.dom.tsx
+new file mode 100644
+index 0000000..3592ebe
+--- /dev/null
++++ b/ts/liao/composerPanels.dom.tsx
+@@ -0,0 +1,1054 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure: the pieces Liao draws around WhatsApp's input box, drawn the
++// same way around Signal's (2026-12-13, the operator: "原来我们有的功能，不能缺失"):
++//
++//   "/" phrases   -> type "/" (then words to filter): a list above the box;
++//                    ↑↓ pick, Enter or a click puts the phrase in the box
++//                    (Liao fills it in, translated for the contact). Never sends.
++//   ✨ 问 AI       -> a question about this chat; the answer can be put in the
++//                    box or kept as a phrase. Never sends.
++//   建议           -> reply suggestions; "填入" puts one in the box. Never sends.
++//   🎤             -> Windows voice typing (Win+H), when Liao has it switched on.
++//   判断卡         -> Liao's read of the chat, top right of the chat.
++//
++// Liao decides what each shows (same data it sends WhatsApp's page), and does
++// every action itself; this file only draws and reports clicks. Each piece
++// follows Liao's own switch, so it is hidden here when it is off in Liao.
++
++import { useEffect, useState, useSyncExternalStore } from 'react';
++import type { JSX } from 'react';
++
++import type { LiaoPanels } from './types.std.ts';
++import { liaoText } from './types.std.ts';
++
++type PhraseItem = Readonly<{
++  id: string;
++  title: string;
++  text: string;
++  group: string;
++  languageLabel: string;
++}>;
++
++type AiState = Readonly<{
++  available: boolean;
++  busy: boolean;
++  status: string;
++  answer: string;
++  canFill: boolean;
++  canSave: boolean;
++  billedCharacters: number;
++}>;
++
++type Candidate = Readonly<{
++  index: number;
++  role: string;
++  text: string;
++  caution: string;
++  basis: string;
++}>;
++
++type SuggestionsState = Readonly<{
++  available: boolean;
++  state: string;
++  message: string;
++  candidates: ReadonlyArray<Candidate>;
++}>;
++
++type Judgement = Readonly<{
++  headline: string;
++  signals: ReadonlyArray<string>;
++  evidence: ReadonlyArray<string>;
++  sources: string;
++  showRefresh: boolean;
++  refreshLabel: string;
++}>;
++
++// ---------------------------------------------------------------- state
++
++type Local = Readonly<{
++  conversationId: string | undefined;
++  draft: string;
++  focused: boolean;
++  phraseActive: number;
++  phraseSuppressed: boolean;
++  aiOpen: boolean;
++  replyOpen: boolean;
++}>;
++
++let local: Local = {
++  conversationId: undefined,
++  draft: '',
++  focused: false,
++  phraseActive: 0,
++  phraseSuppressed: false,
++  aiOpen: false,
++  replyOpen: false,
++};
++const localListeners = new Set<() => void>();
++
++function setLocal(change: Partial<Local>): void {
++  local = { ...local, ...change };
++  for (const listener of localListeners) {
++    listener();
++  }
++}
++
++function subscribeLocal(listener: () => void): () => void {
++  localListeners.add(listener);
++  return () => {
++    localListeners.delete(listener);
++  };
++}
++
++// The message box reports what is in it and whether it has the focus.
++export function liaoComposerChanged(
++  conversationId: string | undefined,
++  draft: string,
++  focused: boolean
++): void {
++  const switched = conversationId !== local.conversationId;
++  const startedPhrase =
++    draft.trimStart().startsWith('/') &&
++    !local.draft.trimStart().startsWith('/');
++  if (
++    !switched &&
++    draft === local.draft &&
++    focused === local.focused &&
++    !startedPhrase
++  ) {
++    return;
++  }
++  setLocal({
++    conversationId,
++    draft,
++    focused,
++    // A new chat closes the cards (same as on WhatsApp).
++    ...(switched ? { aiOpen: false, replyOpen: false } : {}),
++    // Typing "/" again shows the list again after a pick.
++    ...(startedPhrase || switched ? { phraseSuppressed: false } : {}),
++    ...(draft !== local.draft ? { phraseActive: 0 } : {}),
++  });
++}
++
++const NO_PANELS: LiaoPanels = {};
++
++function subscribePanels(listener: () => void): () => void {
++  return window.LiaoBridge?.subscribePanels(listener) ?? (() => undefined);
++}
++
++function getPanels(): LiaoPanels {
++  return window.LiaoBridge?.getState().status === 'connected'
++    ? (window.LiaoBridge?.getPanels() ?? NO_PANELS)
++    : NO_PANELS;
++}
++
++function subscribeDictate(listener: () => void): () => void {
++  return window.LiaoBridge?.subscribeHintLines(listener) ?? (() => undefined);
++}
++
++function getDictate(): boolean {
++  return (
++    window.LiaoBridge?.getState().status === 'connected' &&
++    window.LiaoBridge?.getDictate() === true
++  );
++}
++
++function str(value: unknown, max = 2000): string {
++  return typeof value === 'string' ? value.slice(0, max) : '';
++}
++
++function readPhrases(data: unknown): ReadonlyArray<PhraseItem> {
++  if (!Array.isArray(data)) {
++    return [];
++  }
++  const items: Array<PhraseItem> = [];
++  for (const raw of data.slice(0, 500)) {
++    const item = raw as Record<string, unknown> | null;
++    const id = str(item?.id, 128);
++    const title = str(item?.title, 200);
++    if (!id || !title) {
++      continue;
++    }
++    items.push({
++      id,
++      title,
++      text: str(item?.text, 200),
++      group: str(item?.group, 60),
++      languageLabel: str(item?.languageLabel, 40) || str(item?.language, 20),
++    });
++  }
++  return items;
++}
++
++function readAi(data: unknown): AiState | undefined {
++  const value = data as Record<string, unknown> | null | undefined;
++  if (!value || typeof value !== 'object' || value.available !== true) {
++    return undefined;
++  }
++  return {
++    available: true,
++    busy: value.busy === true,
++    status: str(value.status, 300),
++    answer: str(value.answer, 4000),
++    canFill: value.canFill === true,
++    canSave: value.canSave === true,
++    billedCharacters: Number.isSafeInteger(value.billedCharacters)
++      ? (value.billedCharacters as number)
++      : 0,
++  };
++}
++
++function readSuggestions(data: unknown): SuggestionsState | undefined {
++  const value = data as Record<string, unknown> | null | undefined;
++  if (!value || typeof value !== 'object' || value.available !== true) {
++    return undefined;
++  }
++  const candidates: Array<Candidate> = [];
++  if (Array.isArray(value.candidates)) {
++    value.candidates.slice(0, 3).forEach((raw, position) => {
++      const item = raw as Record<string, unknown> | null;
++      const text = str(item?.text, 2000);
++      if (!text) {
++        return;
++      }
++      candidates.push({
++        index: Number.isSafeInteger(item?.index)
++          ? (item?.index as number)
++          : position,
++        role: str(item?.role, 20),
++        text,
++        caution: str(item?.caution, 300),
++        basis: str(item?.basis, 300),
++      });
++    });
++  }
++  return {
++    available: true,
++    state: str(value.state, 20) || 'idle',
++    message: str(value.message, 300),
++    candidates,
++  };
++}
++
++function readJudgement(data: unknown): Judgement | undefined {
++  const value = data as Record<string, unknown> | null | undefined;
++  const headline = str(value?.headline, 200);
++  if (!value || !headline) {
++    return undefined;
++  }
++  const strings = (raw: unknown, count: number) =>
++    Array.isArray(raw)
++      ? raw
++          .filter(item => typeof item === 'string' && item.length > 0)
++          .slice(0, count)
++          .map(item => (item as string).slice(0, 300))
++      : [];
++  return {
++    headline,
++    signals: strings(value.signals, 3),
++    evidence: strings(value.evidence, 8),
++    sources: str(value.sources, 200),
++    showRefresh: value.showRefresh === true,
++    refreshLabel: str(value.refreshLabel, 40),
++  };
++}
++
++// Same filter as Liao's PhraseLibraryV1.MatchSlashQuery and WhatsApp's page:
++// "/谢 客户" lists phrases whose title, text or group has every word.
++function filterPhrases(
++  items: ReadonlyArray<PhraseItem>,
++  draft: string
++): ReadonlyArray<PhraseItem> {
++  const query = draft.trimStart().slice(1).trim().toLowerCase();
++  const words = query.split(/\s+/).filter(word => word.length > 0);
++  const matched =
++    words.length === 0
++      ? items
++      : items.filter(item =>
++          words.every(
++            word =>
++              item.title.toLowerCase().includes(word) ||
++              item.text.toLowerCase().includes(word) ||
++              item.group.toLowerCase().includes(word)
++          )
++        );
++  return matched.slice(0, 30);
++}
++
++function shownPhrases(): ReadonlyArray<PhraseItem> {
++  if (!local.focused || local.phraseSuppressed) {
++    return [];
++  }
++  if (!local.draft.trimStart().startsWith('/')) {
++    return [];
++  }
++  return filterPhrases(readPhrases(getPanels().phrases), local.draft);
++}
++
++function phraseListOpen(): boolean {
++  return (
++    local.focused &&
++    !local.phraseSuppressed &&
++    local.draft.trimStart().startsWith('/') &&
++    readPhrases(getPanels().phrases).length > 0
++  );
++}
++
++function pickPhrase(item: PhraseItem): void {
++  setLocal({ phraseSuppressed: true });
++  window.LiaoBridge?.runPanelAction({
++    panel: 'phrases',
++    action: 'pick',
++    text: item.id,
++  });
++}
++
++// Keys in the message box while the phrase list is open: ↑↓ choose, Enter
++// puts the phrase in the box (it does not send), Esc closes the list.
++// Returns true when the key was used here.
++export function liaoPhraseKey(key: 'up' | 'down' | 'enter' | 'escape'): boolean {
++  if (!phraseListOpen()) {
++    return false;
++  }
++  if (key === 'escape') {
++    setLocal({ phraseSuppressed: true });
++    return true;
++  }
++  const shown = shownPhrases();
++  if (shown.length === 0) {
++    // Nothing matches: Enter goes on as usual, the arrows too.
++    return false;
++  }
++  if (key === 'enter') {
++    const item = shown[local.phraseActive] ?? shown[0];
++    if (item) {
++      pickPhrase(item);
++    }
++    return true;
++  }
++  const step = key === 'down' ? 1 : -1;
++  setLocal({
++    phraseActive: (local.phraseActive + step + shown.length) % shown.length,
++  });
++  return true;
++}
++
++// ---------------------------------------------------------------- styles
++
++const CARD = {
++  position: 'absolute',
++  bottom: '8px',
++  zIndex: 30,
++  maxHeight: '320px',
++  overflow: 'auto',
++  padding: '8px',
++  borderRadius: '10px',
++  border: '1px solid rgba(0,0,0,0.08)',
++  background: 'var(--color-background-primary, rgba(255,255,255,0.98))',
++  boxShadow: '0 4px 16px rgba(0,0,0,0.16)',
++  color: 'inherit',
++  fontSize: '12.5px',
++  lineHeight: 1.45,
++} as const;
++
++const SMALL_BUTTON = {
++  border: '1px solid rgba(0,0,0,0.18)',
++  borderRadius: '8px',
++  padding: '4px 10px',
++  background: 'transparent',
++  color: 'inherit',
++  fontSize: '12px',
++  cursor: 'pointer',
++} as const;
++
++const ROUND_ENTRY = {
++  height: '30px',
++  minWidth: '30px',
++  padding: '0 9px',
++  borderRadius: '15px',
++  border: '1px solid rgba(0,0,0,0.12)',
++  background: 'var(--color-background-primary, rgba(255,255,255,0.98))',
++  color: 'inherit',
++  fontSize: '12px',
++  lineHeight: '28px',
++  cursor: 'pointer',
++  boxShadow: '0 2px 8px rgba(0,0,0,0.12)',
++} as const;
++
++const FOOTER = { marginTop: '6px', opacity: 0.45, fontSize: '11px' } as const;
++
++// ---------------------------------------------------------------- pieces
++
++function PhraseList({
++  locale,
++}: Readonly<{ locale: string | undefined }>): JSX.Element | null {
++  if (!phraseListOpen()) {
++    return null;
++  }
++  const shown = shownPhrases();
++  return (
++    <div
++      className="LiaoPhrasePanel"
++      style={{ ...CARD, left: '8px', width: 'min(380px, calc(100% - 16px))' }}
++    >
++      {shown.map((item, index) => (
++        <button
++          key={item.id}
++          type="button"
++          className="LiaoPhraseItem"
++          // Keep the focus in the message box.
++          onMouseDown={event => event.preventDefault()}
++          onMouseEnter={() => setLocal({ phraseActive: index })}
++          onClick={() => pickPhrase(item)}
++          style={{
++            display: 'flex',
++            width: '100%',
++            gap: '10px',
++            alignItems: 'baseline',
++            justifyContent: 'space-between',
++            padding: '7px 9px',
++            border: 0,
++            borderRadius: '8px',
++            background:
++              index === local.phraseActive ? 'rgba(0,0,0,0.06)' : 'transparent',
++            color: 'inherit',
++            fontSize: '12.5px',
++            textAlign: 'start',
++            cursor: 'pointer',
++          }}
++        >
++          <span
++            dir="auto"
++            style={{
++              overflow: 'hidden',
++              textOverflow: 'ellipsis',
++              whiteSpace: 'nowrap',
++            }}
++          >
++            {item.title}
++          </span>
++          <span style={{ flex: 'none', opacity: 0.5, fontSize: '11px' }}>
++            {[item.group, item.languageLabel].filter(Boolean).join(' · ')}
++          </span>
++        </button>
++      ))}
++      {shown.length === 0 && (
++        <div style={{ padding: '7px 9px', opacity: 0.6 }}>
++          {liaoText(locale, '没有找到这样的常用语', 'No phrase like that')}
++        </div>
++      )}
++      <div style={{ ...FOOTER, padding: '0 9px' }}>
++        {shown.length > 0
++          ? liaoText(
++              locale,
++              '↑↓ 选，回车放进输入框（不会直接发送），Esc 关',
++              '↑↓ to choose, Enter puts it in the box (not sent), Esc closes'
++            )
++          : liaoText(
++              locale,
++              '点击即填入输入框（不会直接发送）',
++              'Click to put it in the box (not sent)'
++            )}
++      </div>
++    </div>
++  );
++}
++
++function AiCard({
++  ai,
++  locale,
++}: Readonly<{ ai: AiState; locale: string | undefined }>): JSX.Element {
++  const [question, setQuestion] = useState('');
++  const [note, setNote] = useState('');
++  const ask = () => {
++    const value = question.trim();
++    if (!value) {
++      setNote(liaoText(locale, '先写一个问题再问。', 'Write a question first.'));
++      return;
++    }
++    if (ai.busy) {
++      return;
++    }
++    setNote('');
++    window.LiaoBridge?.runPanelAction({
++      panel: 'ai',
++      action: 'ask',
++      text: value.slice(0, 500),
++    });
++    setQuestion('');
++  };
++  const status =
++    note ||
++    ai.status ||
++    (ai.billedCharacters > 0
++      ? liaoText(
++          locale,
++          `每次提问按 ${ai.billedCharacters} 字符计费`,
++          `Each question costs ${ai.billedCharacters} characters`
++        )
++      : '');
++  return (
++    <div
++      className="LiaoAiPanel"
++      style={{ ...CARD, right: '8px', width: 'min(460px, calc(100% - 16px))' }}
++    >
++      <div
++        style={{
++          display: 'flex',
++          alignItems: 'center',
++          justifyContent: 'space-between',
++          marginBottom: '6px',
++        }}
++      >
++        <span style={{ fontWeight: 600 }}>
++          {liaoText(
++            locale,
++            '问 AI（只作参考，不会发送）',
++            'Ask AI (for reference, never sent)'
++          )}
++        </span>
++        <button
++          type="button"
++          aria-label={liaoText(locale, '关闭', 'Close')}
++          onClick={() => setLocal({ aiOpen: false })}
++          style={{
++            border: 0,
++            background: 'transparent',
++            color: 'inherit',
++            fontSize: '15px',
++            cursor: 'pointer',
++            padding: '2px 6px',
++          }}
++        >
++          ×
++        </button>
++      </div>
++      <textarea
++        className="LiaoAiQuestion"
++        rows={2}
++        maxLength={500}
++        value={question}
++        dir="auto"
++        placeholder={liaoText(
++          locale,
++          '就当前聊天提一个问题（最多 500 字）',
++          'A question about this chat (up to 500 characters)'
++        )}
++        onChange={event => setQuestion(event.target.value)}
++        onKeyDown={event => {
++          if (event.key === 'Enter' && !event.shiftKey) {
++            event.preventDefault();
++            ask();
++          }
++          event.stopPropagation();
++        }}
++        style={{
++          width: '100%',
++          boxSizing: 'border-box',
++          resize: 'vertical',
++          border: '1px solid rgba(0,0,0,0.14)',
++          borderRadius: '8px',
++          padding: '6px 8px',
++          fontSize: '12.5px',
++          background: 'transparent',
++          color: 'inherit',
++        }}
++      />
++      <div
++        style={{
++          display: 'flex',
++          alignItems: 'center',
++          gap: '8px',
++          marginTop: '6px',
++        }}
++      >
++        <button
++          type="button"
++          className="LiaoAiAsk"
++          disabled={ai.busy}
++          onClick={ask}
++          style={{ ...SMALL_BUTTON, padding: '4px 14px' }}
++        >
++          {liaoText(locale, '问', 'Ask')}
++        </button>
++        <span
++          style={{
++            opacity: 0.6,
++            flex: 1,
++            minWidth: 0,
++            overflow: 'hidden',
++            textOverflow: 'ellipsis',
++            whiteSpace: 'nowrap',
++          }}
++        >
++          {ai.busy ? liaoText(locale, '正在想…', 'Thinking…') : status}
++        </span>
++      </div>
++      {ai.answer && (
++        <div
++          className="LiaoAiAnswer"
++          dir="auto"
++          style={{
++            whiteSpace: 'pre-wrap',
++            marginTop: '8px',
++            padding: '8px 9px',
++            borderRadius: '8px',
++            background: 'rgba(0,0,0,0.04)',
++            maxHeight: '180px',
++            overflow: 'auto',
++          }}
++        >
++          {ai.answer}
++        </div>
++      )}
++      <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
++        <button
++          type="button"
++          className="LiaoAiFill"
++          disabled={ai.busy || !ai.canFill}
++          onClick={() =>
++            window.LiaoBridge?.runPanelAction({ panel: 'ai', action: 'fill' })
++          }
++          style={SMALL_BUTTON}
++        >
++          {liaoText(locale, '填入输入栏', 'Put in the box')}
++        </button>
++        <button
++          type="button"
++          className="LiaoAiSave"
++          disabled={ai.busy || !ai.canSave}
++          onClick={() =>
++            window.LiaoBridge?.runPanelAction({
++              panel: 'ai',
++              action: 'save-phrase',
++            })
++          }
++          style={SMALL_BUTTON}
++        >
++          {liaoText(locale, '存为短语', 'Keep as a phrase')}
++        </button>
++      </div>
++      <div style={FOOTER}>
++        {liaoText(
++          locale,
++          '填入输入栏只写草稿，不会发送；回答随提问发给模型。',
++          'Putting it in the box only writes a draft, nothing is sent.'
++        )}
++      </div>
++    </div>
++  );
++}
++
++function ReplyCard({
++  suggestions,
++  locale,
++}: Readonly<{
++  suggestions: SuggestionsState;
++  locale: string | undefined;
++}>): JSX.Element {
++  let body: JSX.Element;
++  const note = (text: string) => (
++    <div style={{ opacity: 0.65, padding: '6px 0' }}>{text}</div>
++  );
++  if (suggestions.state === 'loading') {
++    body = note(liaoText(locale, '正在想怎么回…', 'Thinking of a reply…'));
++  } else if (suggestions.state === 'failed' || suggestions.state === 'empty') {
++    body = note(
++      suggestions.message ||
++        liaoText(locale, '这次没有可用的回复建议', 'No suggestion this time')
++    );
++  } else if (suggestions.state !== 'ready') {
++    body = note(
++      liaoText(locale, '点「建议」生成候选回复。', 'Press 建议 for replies.')
++    );
++  } else {
++    body = (
++      <>
++        {suggestions.candidates.map(candidate => {
++          const recommended = candidate.role === 'recommended';
++          return (
++            <div
++              key={candidate.index}
++              className="LiaoReplyCandidate"
++              style={{
++                display: 'flex',
++                gap: '8px',
++                alignItems: 'flex-start',
++                padding: '8px 9px',
++                marginTop: '6px',
++                borderRadius: '8px',
++                background: 'rgba(0,0,0,0.04)',
++              }}
++            >
++              <div style={{ flex: 1, minWidth: 0 }}>
++                <div
++                  style={{
++                    display: 'inline-block',
++                    fontSize: '11px',
++                    padding: '1px 6px',
++                    borderRadius: '6px',
++                    marginBottom: '4px',
++                    background: recommended
++                      ? 'rgba(0,0,0,0.10)'
++                      : 'rgba(0,0,0,0.06)',
++                    fontWeight: recommended ? 600 : undefined,
++                  }}
++                >
++                  {recommended
++                    ? liaoText(locale, '推荐', 'Best')
++                    : liaoText(locale, '备选', 'Also')}
++                </div>
++                <div
++                  dir="auto"
++                  style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
++                >
++                  {candidate.text}
++                </div>
++                {candidate.caution && (
++                  <div style={{ marginTop: '4px', opacity: 0.7 }}>
++                    {liaoText(locale, '注意：', 'Note: ')}
++                    {candidate.caution}
++                  </div>
++                )}
++                {candidate.basis && (
++                  <div style={{ marginTop: '2px', opacity: 0.55 }}>
++                    {liaoText(locale, '依据：', 'Because: ')}
++                    {candidate.basis}
++                  </div>
++                )}
++              </div>
++              <button
++                type="button"
++                className="LiaoReplyFill"
++                onClick={() =>
++                  window.LiaoBridge?.runPanelAction({
++                    panel: 'suggestions',
++                    action: 'fill',
++                    index: candidate.index,
++                  })
++                }
++                style={{ ...SMALL_BUTTON, flex: 'none' }}
++              >
++                {liaoText(locale, '填入', 'Use')}
++              </button>
++            </div>
++          );
++        })}
++        {suggestions.message && note(suggestions.message)}
++      </>
++    );
++  }
++  return (
++    <div
++      className="LiaoReplyPanel"
++      style={{ ...CARD, right: '8px', width: 'min(520px, calc(100% - 16px))' }}
++    >
++      <div
++        style={{
++          display: 'flex',
++          alignItems: 'center',
++          justifyContent: 'space-between',
++          marginBottom: '4px',
++        }}
++      >
++        <span style={{ fontWeight: 600 }}>
++          {liaoText(
++            locale,
++            '回复建议（只填入，不会发送）',
++            'Reply suggestions (filled in, never sent)'
++          )}
++        </span>
++        <button
++          type="button"
++          aria-label={liaoText(locale, '关闭', 'Close')}
++          onClick={() => {
++            setLocal({ replyOpen: false });
++            window.LiaoBridge?.runPanelAction({
++              panel: 'suggestions',
++              action: 'dismiss',
++            });
++          }}
++          style={{
++            border: 0,
++            background: 'transparent',
++            color: 'inherit',
++            fontSize: '15px',
++            cursor: 'pointer',
++            padding: '2px 6px',
++          }}
++        >
++          ×
++        </button>
++      </div>
++      {body}
++      <div style={FOOTER}>
++        {liaoText(
++          locale,
++          '候选按你的语言生成，填入时会翻成对方的语言；填入后仍要你自己按发送。',
++          'Written in your language, translated when filled in; you still press send.'
++        )}
++      </div>
++    </div>
++  );
++}
++
++// Everything that floats just above the message box. Rendered at the top of
++// Signal's input area; it takes no room of its own.
++export function LiaoComposerPanels({
++  conversationId,
++  locale,
++}: Readonly<{
++  conversationId: string | undefined;
++  locale: string | undefined;
++}>): JSX.Element | null {
++  const panels = useSyncExternalStore(subscribePanels, getPanels);
++  const state = useSyncExternalStore(subscribeLocal, () => local);
++  const dictate = useSyncExternalStore(subscribeDictate, getDictate);
++  if (!conversationId || state.conversationId !== conversationId) {
++    return null;
++  }
++  const ai = readAi(panels.ai);
++  const suggestions = readSuggestions(panels.suggestions);
++  const showDictate = dictate && state.focused;
++  const aiOpen = state.aiOpen && ai !== undefined;
++  const replyOpen = state.replyOpen && suggestions !== undefined;
++  const phrases = phraseListOpen();
++  if (!ai && !suggestions && !showDictate && !phrases) {
++    return null;
++  }
++  return (
++    <div
++      className="LiaoComposerPanels"
++      style={{ position: 'relative', height: 0 }}
++    >
++      {phrases && <PhraseList locale={locale} />}
++      {!phrases && aiOpen && ai && (
++        <div style={{ position: 'absolute', inset: 'auto 0 38px 0' }}>
++          <AiCard ai={ai} locale={locale} />
++        </div>
++      )}
++      {!phrases && replyOpen && suggestions && (
++        <div style={{ position: 'absolute', inset: 'auto 0 38px 0' }}>
++          <ReplyCard suggestions={suggestions} locale={locale} />
++        </div>
++      )}
++      {!phrases && (
++        <div
++          className="LiaoComposerEntries"
++          style={{
++            position: 'absolute',
++            right: '8px',
++            bottom: '6px',
++            display: 'flex',
++            gap: '6px',
++            zIndex: 31,
++          }}
++        >
++          {showDictate && (
++            <button
++              type="button"
++              className="LiaoDictate"
++              title={liaoText(
++                locale,
++                '说话输入（Windows 语音输入）',
++                'Voice typing (Windows)'
++              )}
++              aria-label={liaoText(
++                locale,
++                '说话输入（Windows 语音输入）',
++                'Voice typing (Windows)'
++              )}
++              // Keep the focus in the box: Windows types into it.
++              onMouseDown={event => event.preventDefault()}
++              onClick={() => window.LiaoBridge?.runHintAction('dictate')}
++              style={ROUND_ENTRY}
++            >
++              🎤
++            </button>
++          )}
++          {suggestions && (
++            <button
++              type="button"
++              className="LiaoReplyEntry"
++              title={liaoText(
++                locale,
++                '回复建议（只填入输入框，不会发送）',
++                'Reply suggestions (filled in, never sent)'
++              )}
++              onClick={() => {
++                if (state.replyOpen) {
++                  setLocal({ replyOpen: false });
++                  return;
++                }
++                // The two cards never show together.
++                setLocal({ replyOpen: true, aiOpen: false });
++                if (
++                  suggestions.state !== 'ready' &&
++                  suggestions.state !== 'loading'
++                ) {
++                  window.LiaoBridge?.runPanelAction({
++                    panel: 'suggestions',
++                    action: 'request',
++                  });
++                }
++              }}
++              style={ROUND_ENTRY}
++            >
++              {liaoText(locale, '建议', 'Replies')}
++            </button>
++          )}
++          {ai && (
++            <button
++              type="button"
++              className="LiaoAiEntry"
++              title={liaoText(
++                locale,
++                '问 AI（只作参考，不会发送）',
++                'Ask AI (for reference, never sent)'
++              )}
++              onClick={() =>
++                setLocal({ aiOpen: !state.aiOpen, replyOpen: false })
++              }
++              style={{ ...ROUND_ENTRY, padding: 0, width: '30px' }}
++            >
++              ✨
++            </button>
++          )}
++        </div>
++      )}
++    </div>
++  );
++}
++
++// Liao's read of the chat, top right of the chat (same place as on
++// WhatsApp). Follows the window as the chat area changes size.
++export function LiaoJudgementCard({
++  conversationId,
++  locale,
++}: Readonly<{
++  conversationId: string | undefined;
++  locale: string | undefined;
++}>): JSX.Element | null {
++  const panels = useSyncExternalStore(subscribePanels, getPanels);
++  const judgement = readJudgement(panels.judgement);
++  const [box, setBox] = useState<{ top: number; right: number; width: number }>();
++  const [evidenceOpen, setEvidenceOpen] = useState(false);
++  useEffect(() => {
++    if (!judgement) {
++      return undefined;
++    }
++    const place = () => {
++      const chat = document.querySelector('.module-timeline');
++      if (!chat) {
++        setBox(undefined);
++        return;
++      }
++      const rect = chat.getBoundingClientRect();
++      const width = Math.round(Math.min(340, Math.max(220, rect.width - 24)));
++      setBox(previous =>
++        previous &&
++        previous.top === rect.top &&
++        previous.right === rect.right &&
++        previous.width === width
++          ? previous
++          : { top: rect.top, right: rect.right, width }
++      );
++    };
++    place();
++    const timer = setInterval(place, 1000);
++    window.addEventListener('resize', place);
++    return () => {
++      clearInterval(timer);
++      window.removeEventListener('resize', place);
++    };
++  }, [judgement]);
++  if (!conversationId || !judgement || !box) {
++    return null;
++  }
++  const collapsed =
++    judgement.evidence.length > 0
++      ? `${liaoText(locale, '依据：', 'Because: ')}${judgement.evidence[0]}${
++          judgement.evidence.length > 1 ? liaoText(locale, ' 等', ' …') : ''
++        }`
++      : '';
++  return (
++    <div
++      className="LiaoJudgementCard"
++      dir="auto"
++      style={{
++        position: 'fixed',
++        zIndex: 30,
++        top: `${Math.max(8, Math.round(box.top + 12))}px`,
++        left: `${Math.max(8, Math.round(box.right - box.width - 12))}px`,
++        width: `${box.width}px`,
++        padding: '10px 12px',
++        borderRadius: '10px',
++        border: '1px solid rgba(0,0,0,0.08)',
++        background: 'var(--color-background-primary, rgba(255,255,255,0.97))',
++        boxShadow: '0 2px 8px rgba(0,0,0,0.12)',
++        fontSize: '12.5px',
++        lineHeight: 1.45,
++      }}
++    >
++      <div style={{ fontWeight: 600, marginBottom: '4px' }}>
++        {judgement.headline}
++      </div>
++      {judgement.signals.map(signal => (
++        <div key={signal} style={{ opacity: 0.78 }}>
++          {signal}
++        </div>
++      ))}
++      {collapsed && (
++        <>
++          <button
++            type="button"
++            onClick={() => setEvidenceOpen(!evidenceOpen)}
++            style={{
++              marginTop: '4px',
++              padding: 0,
++              border: 0,
++              background: 'transparent',
++              color: 'inherit',
++              font: 'inherit',
++              opacity: 0.75,
++              textDecoration: 'underline',
++              cursor: 'pointer',
++              textAlign: 'start',
++            }}
++          >
++            {evidenceOpen
++              ? liaoText(locale, '依据（收起）', 'Because (hide)')
++              : collapsed}
++          </button>
++          {evidenceOpen && (
++            <div style={{ marginTop: '2px', opacity: 0.72 }}>
++              {judgement.evidence.map(item => (
++                <div key={item}>· {item}</div>
++              ))}
++            </div>
++          )}
++        </>
++      )}
++      {judgement.sources && (
++        <div style={{ opacity: 0.6, marginTop: '4px' }}>{judgement.sources}</div>
++      )}
++      {judgement.showRefresh && (
++        <button
++          type="button"
++          onClick={() =>
++            window.LiaoBridge?.runPanelAction({
++              panel: 'judgement',
++              action: 'refresh',
++            })
++          }
++          style={{ ...SMALL_BUTTON, marginTop: '8px', padding: '3px 10px' }}
++        >
++          {judgement.refreshLabel ||
++            liaoText(locale, '重新判断', 'Read again')}
++        </button>
++      )}
++    </div>
++  );
 +}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
@@ -3249,10 +4457,10 @@ index 0000000..eb18785
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..a345813
+index 0000000..92bed53
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,285 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -3321,6 +4529,14 @@ index 0000000..a345813
 +  getHintLines: () => ReadonlyArray<LiaoHintLine>;
 +  subscribeHintLines: (listener: () => void) => () => void;
 +  runHintAction: (action: string) => void;
++  // Liao's small mic next to the box (Windows voice typing) is on.
++  getDictate: () => boolean;
++  // The pieces Liao draws around WhatsApp's box ("/" phrases, ✨ ask AI,
++  // reply suggestions, the read of the chat), same data, by name. Clicks go
++  // back with runPanelAction; Liao does the work and never sends.
++  getPanels: () => LiaoPanels;
++  subscribePanels: (listener: () => void) => () => void;
++  runPanelAction: (action: LiaoPanelAction) => void;
 +  getEnhancements: () => LiaoEnhancements;
 +  subscribeEnhancements: (listener: () => void) => () => void;
 +  // Liao asked to open a chat (its notification was clicked).
@@ -3330,6 +4546,20 @@ index 0000000..a345813
 +  // The message box of the open chat, registered by the composer, so Liao's
 +  // sidebar can read it and put a suggested reply into it (never sends).
 +  setComposerAccess: (access: LiaoComposerAccess | undefined) => void;
++}>;
++
++export type LiaoPanels = Readonly<{
++  phrases?: unknown;
++  ai?: unknown;
++  suggestions?: unknown;
++  judgement?: unknown;
++}>;
++
++export type LiaoPanelAction = Readonly<{
++  panel: 'phrases' | 'ai' | 'suggestions' | 'judgement';
++  action: string;
++  text?: string;
++  index?: number;
 +}>;
 +
 +export type LiaoHintLine = Readonly<{
