@@ -924,10 +924,10 @@ index 0000000..ee5baa5
 +window.LiaoBridge = api;
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..96d61f2
+index 0000000..c8a57be
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,342 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -1171,11 +1171,12 @@ index 0000000..96d61f2
 +      current.original.length > 120
 +        ? `${current.original.slice(0, 120)}…`
 +        : current.original;
-+    text = `${liaoText(locale, '原文：', 'Original: ')}${original}  ·  ${liaoText(
++    // The action comes first: a long original is cut at the end, not the hint.
++    text = `${liaoText(
 +      locale,
-+      '再按回车发送，Esc 恢复原文 · 对方语言：',
-+      'Enter to send, Esc for the original · Contact language: '
-+    )}`;
++      '再按回车发送，Esc 恢复原文',
++      'Enter to send, Esc for the original'
++    )}  ·  ${liaoText(locale, '原文：', 'Original: ')}${original}`;
 +  } else {
 +    text = `${liaoText(locale, '没有发送，翻译失败：', 'Not sent, translation failed: ')}${liaoErrorText(
 +      locale,
