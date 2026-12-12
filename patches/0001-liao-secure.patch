@@ -2864,10 +2864,10 @@ index 0000000..5478335
 +}
 diff --git a/ts/liao/composerPanels.dom.tsx b/ts/liao/composerPanels.dom.tsx
 new file mode 100644
-index 0000000..3592ebe
+index 0000000..c456cc6
 --- /dev/null
 +++ b/ts/liao/composerPanels.dom.tsx
-@@ -0,0 +1,1054 @@
+@@ -0,0 +1,1117 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -2887,7 +2887,8 @@ index 0000000..3592ebe
 +// every action itself; this file only draws and reports clicks. Each piece
 +// follows Liao's own switch, so it is hidden here when it is off in Liao.
 +
-+import { useEffect, useState, useSyncExternalStore } from 'react';
++import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
++import { createPortal } from 'react-dom';
 +import type { JSX } from 'react';
 +
 +import type { LiaoPanels } from './types.std.ts';
@@ -3178,7 +3179,9 @@ index 0000000..3592ebe
 +// Keys in the message box while the phrase list is open: ↑↓ choose, Enter
 +// puts the phrase in the box (it does not send), Esc closes the list.
 +// Returns true when the key was used here.
-+export function liaoPhraseKey(key: 'up' | 'down' | 'enter' | 'escape'): boolean {
++export function liaoPhraseKey(
++  key: 'up' | 'down' | 'enter' | 'escape'
++): boolean {
 +  if (!phraseListOpen()) {
 +    return false;
 +  }
@@ -3335,7 +3338,9 @@ index 0000000..3592ebe
 +  const ask = () => {
 +    const value = question.trim();
 +    if (!value) {
-+      setNote(liaoText(locale, '先写一个问题再问。', 'Write a question first.'));
++      setNote(
++        liaoText(locale, '先写一个问题再问。', 'Write a question first.')
++      );
 +      return;
 +    }
 +    if (ai.busy) {
@@ -3676,117 +3681,170 @@ index 0000000..3592ebe
 +  const panels = useSyncExternalStore(subscribePanels, getPanels);
 +  const state = useSyncExternalStore(subscribeLocal, () => local);
 +  const dictate = useSyncExternalStore(subscribeDictate, getDictate);
-+  if (!conversationId || state.conversationId !== conversationId) {
-+    return null;
-+  }
 +  const ai = readAi(panels.ai);
 +  const suggestions = readSuggestions(panels.suggestions);
 +  const showDictate = dictate && state.focused;
 +  const aiOpen = state.aiOpen && ai !== undefined;
 +  const replyOpen = state.replyOpen && suggestions !== undefined;
 +  const phrases = phraseListOpen();
-+  if (!ai && !suggestions && !showDictate && !phrases) {
++  const shown =
++    Boolean(conversationId) &&
++    state.conversationId === conversationId &&
++    Boolean(ai || suggestions || showDictate || phrases);
++
++  // Signal's input box cuts off whatever sticks out of it (overflow:
++  // hidden; 12-13 real machine: "/" showed nothing). So the panels float on
++  // the page, kept just above the box.
++  const anchor = useRef<HTMLDivElement>(null);
++  const [box, setBox] =
++    useState<Readonly<{ left: number; top: number; width: number }>>();
++  useEffect(() => {
++    if (!shown) {
++      return undefined;
++    }
++    const place = () => {
++      const element =
++        anchor.current?.closest('.module-composition-input__input') ??
++        anchor.current;
++      if (!element) {
++        return;
++      }
++      const rect = element.getBoundingClientRect();
++      setBox(previous =>
++        previous &&
++        previous.left === rect.left &&
++        previous.top === rect.top &&
++        previous.width === rect.width
++          ? previous
++          : { left: rect.left, top: rect.top, width: rect.width }
++      );
++    };
++    place();
++    const timer = setInterval(place, 300);
++    window.addEventListener('resize', place);
++    return () => {
++      clearInterval(timer);
++      window.removeEventListener('resize', place);
++    };
++  }, [shown]);
++
++  if (!shown) {
 +    return null;
 +  }
++  if (!box) {
++    return <div ref={anchor} style={{ height: 0 }} />;
++  }
 +  return (
-+    <div
-+      className="LiaoComposerPanels"
-+      style={{ position: 'relative', height: 0 }}
-+    >
-+      {phrases && <PhraseList locale={locale} />}
-+      {!phrases && aiOpen && ai && (
-+        <div style={{ position: 'absolute', inset: 'auto 0 38px 0' }}>
-+          <AiCard ai={ai} locale={locale} />
-+        </div>
-+      )}
-+      {!phrases && replyOpen && suggestions && (
-+        <div style={{ position: 'absolute', inset: 'auto 0 38px 0' }}>
-+          <ReplyCard suggestions={suggestions} locale={locale} />
-+        </div>
-+      )}
-+      {!phrases && (
++    <div ref={anchor} style={{ height: 0 }}>
++      {createPortal(
 +        <div
-+          className="LiaoComposerEntries"
++          className="LiaoComposerPanels"
 +          style={{
-+            position: 'absolute',
-+            right: '8px',
-+            bottom: '6px',
-+            display: 'flex',
-+            gap: '6px',
-+            zIndex: 31,
++            position: 'fixed',
++            left: `${box.left}px`,
++            top: `${box.top}px`,
++            width: `${box.width}px`,
++            height: 0,
++            zIndex: 30,
 +          }}
 +        >
-+          {showDictate && (
-+            <button
-+              type="button"
-+              className="LiaoDictate"
-+              title={liaoText(
-+                locale,
-+                '说话输入（Windows 语音输入）',
-+                'Voice typing (Windows)'
-+              )}
-+              aria-label={liaoText(
-+                locale,
-+                '说话输入（Windows 语音输入）',
-+                'Voice typing (Windows)'
-+              )}
-+              // Keep the focus in the box: Windows types into it.
-+              onMouseDown={event => event.preventDefault()}
-+              onClick={() => window.LiaoBridge?.runHintAction('dictate')}
-+              style={ROUND_ENTRY}
-+            >
-+              🎤
-+            </button>
++          {phrases && <PhraseList locale={locale} />}
++          {!phrases && aiOpen && ai && (
++            <div style={{ position: 'absolute', inset: 'auto 0 38px 0' }}>
++              <AiCard ai={ai} locale={locale} />
++            </div>
 +          )}
-+          {suggestions && (
-+            <button
-+              type="button"
-+              className="LiaoReplyEntry"
-+              title={liaoText(
-+                locale,
-+                '回复建议（只填入输入框，不会发送）',
-+                'Reply suggestions (filled in, never sent)'
-+              )}
-+              onClick={() => {
-+                if (state.replyOpen) {
-+                  setLocal({ replyOpen: false });
-+                  return;
-+                }
-+                // The two cards never show together.
-+                setLocal({ replyOpen: true, aiOpen: false });
-+                if (
-+                  suggestions.state !== 'ready' &&
-+                  suggestions.state !== 'loading'
-+                ) {
-+                  window.LiaoBridge?.runPanelAction({
-+                    panel: 'suggestions',
-+                    action: 'request',
-+                  });
-+                }
++          {!phrases && replyOpen && suggestions && (
++            <div style={{ position: 'absolute', inset: 'auto 0 38px 0' }}>
++              <ReplyCard suggestions={suggestions} locale={locale} />
++            </div>
++          )}
++          {!phrases && (
++            <div
++              className="LiaoComposerEntries"
++              style={{
++                position: 'absolute',
++                right: '8px',
++                bottom: '6px',
++                display: 'flex',
++                gap: '6px',
++                zIndex: 31,
 +              }}
-+              style={ROUND_ENTRY}
 +            >
-+              {liaoText(locale, '建议', 'Replies')}
-+            </button>
-+          )}
-+          {ai && (
-+            <button
-+              type="button"
-+              className="LiaoAiEntry"
-+              title={liaoText(
-+                locale,
-+                '问 AI（只作参考，不会发送）',
-+                'Ask AI (for reference, never sent)'
++              {showDictate && (
++                <button
++                  type="button"
++                  className="LiaoDictate"
++                  title={liaoText(
++                    locale,
++                    '说话输入（Windows 语音输入）',
++                    'Voice typing (Windows)'
++                  )}
++                  aria-label={liaoText(
++                    locale,
++                    '说话输入（Windows 语音输入）',
++                    'Voice typing (Windows)'
++                  )}
++                  // Keep the focus in the box: Windows types into it.
++                  onMouseDown={event => event.preventDefault()}
++                  onClick={() => window.LiaoBridge?.runHintAction('dictate')}
++                  style={ROUND_ENTRY}
++                >
++                  🎤
++                </button>
 +              )}
-+              onClick={() =>
-+                setLocal({ aiOpen: !state.aiOpen, replyOpen: false })
-+              }
-+              style={{ ...ROUND_ENTRY, padding: 0, width: '30px' }}
-+            >
-+              ✨
-+            </button>
++              {suggestions && (
++                <button
++                  type="button"
++                  className="LiaoReplyEntry"
++                  title={liaoText(
++                    locale,
++                    '回复建议（只填入输入框，不会发送）',
++                    'Reply suggestions (filled in, never sent)'
++                  )}
++                  onClick={() => {
++                    if (state.replyOpen) {
++                      setLocal({ replyOpen: false });
++                      return;
++                    }
++                    // The two cards never show together.
++                    setLocal({ replyOpen: true, aiOpen: false });
++                    if (
++                      suggestions.state !== 'ready' &&
++                      suggestions.state !== 'loading'
++                    ) {
++                      window.LiaoBridge?.runPanelAction({
++                        panel: 'suggestions',
++                        action: 'request',
++                      });
++                    }
++                  }}
++                  style={ROUND_ENTRY}
++                >
++                  {liaoText(locale, '建议', 'Replies')}
++                </button>
++              )}
++              {ai && (
++                <button
++                  type="button"
++                  className="LiaoAiEntry"
++                  title={liaoText(
++                    locale,
++                    '问 AI（只作参考，不会发送）',
++                    'Ask AI (for reference, never sent)'
++                  )}
++                  onClick={() =>
++                    setLocal({ aiOpen: !state.aiOpen, replyOpen: false })
++                  }
++                  style={{ ...ROUND_ENTRY, padding: 0, width: '30px' }}
++                >
++                  ✨
++                </button>
++              )}
++            </div>
 +          )}
-+        </div>
++        </div>,
++        document.body
 +      )}
 +    </div>
 +  );
@@ -3803,7 +3861,11 @@ index 0000000..3592ebe
 +}>): JSX.Element | null {
 +  const panels = useSyncExternalStore(subscribePanels, getPanels);
 +  const judgement = readJudgement(panels.judgement);
-+  const [box, setBox] = useState<{ top: number; right: number; width: number }>();
++  const [box, setBox] = useState<{
++    top: number;
++    right: number;
++    width: number;
++  }>();
 +  const [evidenceOpen, setEvidenceOpen] = useState(false);
 +  useEffect(() => {
 +    if (!judgement) {
@@ -3902,7 +3964,9 @@ index 0000000..3592ebe
 +        </>
 +      )}
 +      {judgement.sources && (
-+        <div style={{ opacity: 0.6, marginTop: '4px' }}>{judgement.sources}</div>
++        <div style={{ opacity: 0.6, marginTop: '4px' }}>
++          {judgement.sources}
++        </div>
 +      )}
 +      {judgement.showRefresh && (
 +        <button
@@ -3915,8 +3979,7 @@ index 0000000..3592ebe
 +          }
 +          style={{ ...SMALL_BUTTON, marginTop: '8px', padding: '3px 10px' }}
 +        >
-+          {judgement.refreshLabel ||
-+            liaoText(locale, '重新判断', 'Read again')}
++          {judgement.refreshLabel || liaoText(locale, '重新判断', 'Read again')}
 +        </button>
 +      )}
 +    </div>
@@ -3924,10 +3987,10 @@ index 0000000..3592ebe
 +}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..b4d5bb2
+index 0000000..a4e2e5d
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,563 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4058,6 +4121,10 @@ index 0000000..b4d5bb2
 +    },
 +  };
 +  bridge.setComposerAccess(access);
++  // A chat was opened: ask Liao for the latest "/" phrases, ✨ and the rest
++  // (12-13 real machine: what Liao sent while Liao Secure was starting up
++  // was lost, and "/" showed nothing).
++  bridge.runPanelAction({ panel: 'phrases', action: 'sync' });
 +  return () => {
 +    if (window.LiaoBridge === bridge) {
 +      bridge.setComposerAccess(undefined);
