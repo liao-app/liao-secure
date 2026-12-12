@@ -55,7 +55,7 @@ Liao's broadcast panel sends one message to chats the user picked, only to chats
 
 | `op` | Arguments | `payload` |
 |---|---|---|
-| `status` | none | `{ ok, signedIn, online, socket }` |
+| `status` | none | `{ ok, signedIn, online, socket, idleMs }`: `online` needs both a network and an open Signal server connection; `idleMs` is how long ago the user last typed, clicked or scrolled in this window (-1 if not since start), so Liao can wait while the user is using it. Only the gap is sent, never a clock time |
 | `listChats` | none | `{ ok, signedIn, online, chats: [{ key (chat hash), title, kind: "group", "person" or "self", isNumber, canPost, unread, archived }] }`: Note to Self and every chat with activity, most recent first, at most 3000. Listing also makes those hashes usable in the requests below |
 | `openChat` | `conversation` | `{ opened }` |
 | `send` | `conversation`, `text`, `images?` (up to 3 `{ name, mime, data (base64) }`, JPEG/PNG/WebP/GIF, 15 MB each; the text is the caption under them) | `{ sent: true, messageId, state, total, sentCount, failedCount, pendingCount }`, or `{ sent: false, touched, reason }`. `touched: false` means nothing was added to the chat. Reasons: `not_signed_in`, `offline`, `not_found`, `unknown_chat`, `empty`, `left_group`, `blocked`, `admin_only`, `too_long`, `expired`, `cannot_post`, `safety_number_changed` (the user confirms that in Signal; it is never confirmed for them), `image_failed` |

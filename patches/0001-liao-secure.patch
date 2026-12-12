@@ -1557,10 +1557,10 @@ index 0000000..55907db
 +window.LiaoBridge = api;
 diff --git a/ts/liao/broadcast.preload.ts b/ts/liao/broadcast.preload.ts
 new file mode 100644
-index 0000000..9a860b4
+index 0000000..11b2241
 --- /dev/null
 +++ b/ts/liao/broadcast.preload.ts
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,356 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -1574,7 +1574,7 @@ index 0000000..9a860b4
 +//                 text as caption) through Signal's normal send path
 +//   sendStatus  – what the Signal server said about that message
 +//   markRead / markAllRead / leaveGroup
-+//   status      – signed in, online
++//   status      – signed in, online, ms since the user last typed/clicked
 +// Nothing here skips a safety check: a chat with a changed safety number,
 +// a group we were removed from or a blocked chat is reported back and left
 +// alone, exactly like the Send button would refuse it.
@@ -1600,6 +1600,22 @@ index 0000000..9a860b4
 +]);
 +
 +type Payload = Record<string, unknown>;
++
++// When the user last typed or clicked in this window. Liao's broadcast waits
++// while the user is using the account, the same as for its web platforms.
++// Only the gap is reported (idleMs), never a clock time.
++let lastUserInputAt = 0;
++const noteUserInput = (event: Event): void => {
++  if (event.isTrusted) {
++    lastUserInputAt = Date.now();
++  }
++};
++for (const type of ['keydown', 'pointerdown', 'wheel']) {
++  window.addEventListener(type, noteUserInput, {
++    capture: true,
++    passive: true,
++  });
++}
 +type ReduxLike = { getState: () => any };
 +
 +function store(): ReduxLike | undefined {
@@ -1620,6 +1636,7 @@ index 0000000..9a860b4
 +    signedIn,
 +    online: network.isOnline !== false && (socket === '' || socket === 'OPEN'),
 +    socket,
++    idleMs: lastUserInputAt === 0 ? -1 : Date.now() - lastUserInputAt,
 +  };
 +}
 +
