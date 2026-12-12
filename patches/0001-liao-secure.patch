@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..a2daede
+index 0000000..75c8bae
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,844 @@
+@@ -0,0 +1,857 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -100,6 +100,9 @@ index 0000000..a2daede
 +    }
 +  }
 +}
++
++// The last copy of each piece Liao draws around the box, by name.
++const lastPanels = new Map<string, { panel: string; data: unknown }>();
 +
 +function setState(next: LiaoBridgeState): void {
 +  state = next;
@@ -207,18 +210,19 @@ index 0000000..a2daede
 +  } else if (message.type === 'composerPanel') {
 +    // "/" phrases, ✨ ask AI, reply suggestions, the read of the chat: the
 +    // same data Liao gives WhatsApp's page, drawn around Signal's box.
-+    if (
-+      rendererContents &&
-+      !rendererContents.isDestroyed() &&
-+      typeof message.panel === 'string'
-+    ) {
-+      rendererContents.send('liao-bridge:composer-panel', {
++    // Kept, so a window that shows up later still gets it.
++    if (typeof message.panel === 'string') {
++      const panel = {
 +        panel: message.panel,
 +        data:
 +          message.data && typeof message.data === 'object'
 +            ? message.data
 +            : null,
-+      });
++      };
++      lastPanels.set(message.panel, panel);
++      if (rendererContents && !rendererContents.isDestroyed()) {
++        rendererContents.send('liao-bridge:composer-panel', panel);
++      }
 +    }
 +  } else if (
 +    message.type === 'openChat' &&
@@ -277,6 +281,9 @@ index 0000000..a2daede
 +    if (lastSignedIn !== undefined) {
 +      send({ type: 'status', signedIn: lastSignedIn });
 +    }
++    // What Liao drew around the box before we were connected was lost:
++    // ask for it again ("/" phrases first showed nothing, 2026-12-13).
++    send({ type: 'panelAction', panel: 'phrases', action: 'sync' });
 +  });
 +
 +  s.on('data', (chunk: string) => {
@@ -817,7 +824,13 @@ index 0000000..a2daede
 +  );
 +  ipcMain.on('liao-bridge:signed-in', (event, signedIn: unknown) => {
 +    // Only the main window has the chat store; it is the one that answers.
++    const first = rendererContents !== event.sender;
 +    rendererContents = event.sender;
++    if (first) {
++      for (const panel of lastPanels.values()) {
++        event.sender.send('liao-bridge:composer-panel', panel);
++      }
++    }
 +    if (typeof signedIn === 'boolean') {
 +      reportSignedIn(signedIn);
 +    }
