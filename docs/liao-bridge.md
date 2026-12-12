@@ -24,13 +24,24 @@ One JSON object per line, UTF-8. Requests carry an `id`; the reply carries the s
 | Secure → Liao | `translate` | `text`, `direction` (`incoming` = from the other side, into my language; `outgoing` = what I am about to send, into the other side's language), `conversationKey` (SHA-256 of the Signal conversation id, no names or numbers), `conversationTitle` (display only, may be empty) | `{ id, ok: true, translated, sourceLanguage?, targetLanguage }` or `{ id, ok: false, error }` |
 | Secure → Liao | `setPeerLanguage` | `conversationKey`, `conversationTitle`, `language` (a code such as `en`, `pt-BR`) | `{ id, ok }` |
 | Secure → Liao | `unread` | `total` | none |
+| Secure → Liao | `status` | `signedIn` (true = Signal shows its chat list, false = the QR code page) | none |
+| Secure → Liao | `notify` | `chatKey` (same hash as `conversationKey`), `title` (chat name), `body` (start of the message, up to 500 characters), `isGroup` | none |
 | Liao → Secure | `settings` | `settings` | none |
+| Liao → Secure | `openChat` | `chatKey` (from an earlier `notify`) | none |
 
 `settings`: `{ myLanguage, autoTranslateIncoming, composerTranslate, translateOwnMessages }`. `translateOwnMessages` is for testing in Note to Self only; Liao leaves it off.
 
 `error` values: `quota` (balance empty), `unauthorized` (not signed in to Liao), `network`, `server`, `timeout`, `unavailable`, `invalid`, `no_language` (outgoing only: Liao does not know the other side's language yet).
 
 Liao chooses the target language: for `incoming` the user's language; for `outgoing` the other side's language for that conversation. Liao learns it by itself: when an incoming message turns out to be in another language, Liao remembers that language for the conversation. The user can also pick it in the line above the message box (`setPeerLanguage`); a picked language always wins over a learned one. While Liao does not know it, the first Enter sends the text as typed (the same rule Liao uses on its other platforms) and the line above the box offers the picker.
+
+## Notifications
+
+While Liao is connected, Liao Secure does not show its own Windows notifications for messages: it sends `notify`, and Liao shows one notification the way it does for its other platforms (Liao's own "show message content" setting decides whether the text appears; phone numbers never do). Clicking it brings Liao forward on that account and sends `openChat`. When Liao is not connected, Signal's own notifications work as usual. Call notifications stay with Signal.
+
+## Network
+
+Liao passes the account's proxy as `HTTPS_PROXY` (Signal's own network only reads this variable; `http://` and `socks5://` work), plus `--proxy-server` for the browser engine. A proxy with a user name and password goes through Liao's local gateway on 127.0.0.1.
 
 ## Limits
 

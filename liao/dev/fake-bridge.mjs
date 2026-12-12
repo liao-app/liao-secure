@@ -74,6 +74,10 @@ const server = createServer(socket => {
       } else if (m.type === 'setPeerLanguage') {
         console.log(`peer language ${m.language} conv=${String(m.conversationKey).slice(0, 8)}`);
         reply({ id: m.id, ok: true });
+      } else if (m.type === 'status') {
+        console.log(`signed in: ${m.signedIn}`);
+      } else if (m.type === 'notify') {
+        console.log(`notify: chat ${String(m.chatKey).slice(0, 8)}…, title ${String(m.title ?? '').length} chars, body ${String(m.body ?? '').length} chars`);
       } else if (m.type === 'unread') {
         if (m.total !== unread) {
           unread = m.total;

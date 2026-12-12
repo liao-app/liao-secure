@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..ce22e72
+index 0000000..22d40cf
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,585 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -31,6 +31,7 @@ index 0000000..ce22e72
 +import type {
 +  LiaoBridgeSettings,
 +  LiaoBridgeState,
++  LiaoNotifyRequest,
 +  LiaoPeerLanguageRequest,
 +  LiaoTranslateRequest,
 +  LiaoTranslateResult,
@@ -77,6 +78,10 @@ index 0000000..ce22e72
 +let socket: Socket | undefined;
 +let lineBuffer = '';
 +let lastUnread: number | undefined;
++let lastSignedIn: boolean | undefined;
++// chat key (hash sent to Liao) -> conversation id, for "open this chat"
++const notifiedChats = new Map<string, string>();
++const NOTIFIED_CHATS_LIMIT = 500;
 +let retryTimer: NodeJS.Timeout | undefined;
 +
 +type Pending = {
@@ -165,6 +170,17 @@ index 0000000..ce22e72
 +  }
 +  if (message.type === 'settings') {
 +    setState({ status: state.status, settings: readSettings(message.settings) });
++  } else if (message.type === 'request' && typeof message.rid === 'string') {
++    forwardRequest(message);
++  } else if (message.type === 'openChat' && typeof message.chatKey === 'string') {
++    const conversationId = notifiedChats.get(message.chatKey);
++    if (conversationId) {
++      for (const contents of webContents.getAllWebContents()) {
++        if (!contents.isDestroyed()) {
++          contents.send('liao-bridge:open-conversation', conversationId);
++        }
++      }
++    }
 +  }
 +}
 +
@@ -206,6 +222,9 @@ index 0000000..ce22e72
 +    setState({ status: 'connected', settings: readSettings(reply.settings) });
 +    if (lastUnread !== undefined) {
 +      send({ type: 'unread', total: lastUnread });
++    }
++    if (lastSignedIn !== undefined) {
++      send({ type: 'status', signedIn: lastSignedIn });
 +    }
 +  });
 +
@@ -415,7 +434,145 @@ index 0000000..ce22e72
 +  }
 +}
 +
++// Signed in = Signal shows its chat list; not signed in = the QR code page.
++export function reportSignedIn(signedIn: boolean): void {
++  lastSignedIn = signedIn;
++  if (state.status === 'connected') {
++    send({ type: 'status', signedIn });
++  }
++}
++
++// A new message while Liao is connected: Liao shows the notification instead
++// of Signal (one notification per message, and clicking it opens the chat in
++// Liao). Only the chat hash, its name and the first part of the text are
++// sent, over the local pipe; Liao applies its own "show message content"
++// setting.
++export function notify(req: LiaoNotifyRequest): boolean {
++  if (state.status !== 'connected' || !req?.conversationId) {
++    return false;
++  }
++  const chatKey = rememberChat(req.conversationId);
++  return send({
++    type: 'notify',
++    chatKey,
++    title: String(req.title ?? '').slice(0, 200),
++    body: String(req.body ?? '').slice(0, 500),
++    isGroup: req.isGroup === true,
++  });
++}
++
++// ---- Liao's sidebar asks about the open chat (read it, read or fill the
++// message box). The renderer answers; conversation ids become the same hash
++// Liao already knows from translations before anything leaves this process.
++const RENDERER_TIMEOUT_MS = 5000;
++const OPS = new Set(['readChat', 'readComposer', 'writeComposer', 'releaseComposer']);
++const requests = new Map<string, ReturnType<typeof setTimeout>>();
++let rendererContents: Electron.WebContents | undefined;
++
++function answer(rid: string, payload: Record<string, unknown>): void {
++  const timer = requests.get(rid);
++  if (timer === undefined) {
++    return;
++  }
++  clearTimeout(timer);
++  requests.delete(rid);
++  send({ type: 'result', rid, payload });
++}
++
++function rememberChat(conversationId: string): string {
++  const chatKey = conversationKey(conversationId);
++  notifiedChats.delete(chatKey);
++  notifiedChats.set(chatKey, conversationId);
++  while (notifiedChats.size > NOTIFIED_CHATS_LIMIT) {
++    const oldest = notifiedChats.keys().next().value;
++    if (oldest === undefined) {
++      break;
++    }
++    notifiedChats.delete(oldest);
++  }
++  return chatKey;
++}
++
++function forwardRequest(message: Record<string, unknown>): void {
++  const rid = String(message.rid).slice(0, 64);
++  const op = typeof message.op === 'string' ? message.op : '';
++  if (!OPS.has(op) || requests.size > 16) {
++    send({ type: 'result', rid, payload: { ok: false, reason: 'unsupported' } });
++    return;
++  }
++  const contents = rendererContents;
++  if (!contents || contents.isDestroyed()) {
++    send({ type: 'result', rid, payload: { ok: false, reason: 'not_ready' } });
++    return;
++  }
++  let conversationId: string | undefined;
++  if (op === 'writeComposer' || op === 'releaseComposer') {
++    conversationId =
++      typeof message.conversation === 'string'
++        ? notifiedChats.get(message.conversation)
++        : undefined;
++    if (!conversationId) {
++      send({ type: 'result', rid, payload: { placed: false, reason: 'unknown_chat' } });
++      return;
++    }
++  }
++  requests.set(
++    rid,
++    setTimeout(() => {
++      requests.delete(rid);
++      send({ type: 'result', rid, payload: { ok: false, reason: 'timeout' } });
++    }, RENDERER_TIMEOUT_MS)
++  );
++  contents.send('liao-bridge:request', {
++    rid,
++    op,
++    conversationId,
++    text: typeof message.text === 'string' ? message.text : undefined,
++  });
++}
++
++function onRendererResult(result: { rid?: unknown; payload?: unknown }): void {
++  if (typeof result?.rid !== 'string' || !result.payload || typeof result.payload !== 'object') {
++    return;
++  }
++  const payload = { ...(result.payload as Record<string, unknown>) };
++  if ('conversationId' in payload) {
++    const id = typeof payload.conversationId === 'string' ? payload.conversationId : '';
++    delete payload.conversationId;
++    payload.conversation = id ? rememberChat(id) : '';
++    if (id && Array.isArray(payload.messages) && payload.messages.length === 0) {
++      // A chat is open but has no text yet: Liao still learns which chat it is.
++      payload.openEmptyChat = payload.conversation;
++    }
++  }
++  answer(result.rid, payload);
++}
++
 +export function startLiaoBridge(): void {
++  ipcMain.on('liao-bridge:result', (event, result) => {
++    if (event.sender === rendererContents) {
++      onRendererResult(result);
++    }
++  });
++  ipcMain.on('liao-bridge:chat-changed', (event, conversationId: unknown) => {
++    if (event.sender !== rendererContents || state.status !== 'connected') {
++      return;
++    }
++    send({
++      type: 'chatChanged',
++      chatKey: typeof conversationId === 'string' && conversationId ? rememberChat(conversationId) : '',
++    });
++  });
++  ipcMain.handle('liao-bridge:notify', (_event, req: LiaoNotifyRequest) =>
++    notify(req)
++  );
++  ipcMain.on('liao-bridge:signed-in', (event, signedIn: unknown) => {
++    // Only the main window has the chat store; it is the one that answers.
++    rendererContents = event.sender;
++    if (typeof signedIn === 'boolean') {
++      reportSignedIn(signedIn);
++    }
++  });
 +  ipcMain.handle('liao-bridge:state', () => state);
 +  ipcMain.handle(
 +    'liao-bridge:translate',
@@ -597,10 +754,10 @@ index b6a56d0..f7b3aa0 100644
      </>
    );
 diff --git a/ts/components/CompositionInput.dom.tsx b/ts/components/CompositionInput.dom.tsx
-index a7a8921..348be77 100644
+index a7a8921..0b62f67 100644
 --- a/ts/components/CompositionInput.dom.tsx
 +++ b/ts/components/CompositionInput.dom.tsx
-@@ -94,6 +94,11 @@ import { tw } from '../axo/tw.dom.tsx';
+@@ -94,6 +94,12 @@ import { tw } from '../axo/tw.dom.tsx';
  import type { Emoji } from '../axo/emoji.std.ts';
  import { RecoveryKeyPasteWarning } from './RecoveryKeyPasteWarning.dom.tsx';
  import { mergeProps, useFocusVisible, useFocusWithin } from 'react-aria';
@@ -608,15 +765,47 @@ index a7a8921..348be77 100644
 +  LiaoComposerHint,
 +  liaoHandleEnter,
 +  liaoHandleEscape,
++  liaoRegisterComposer,
 +} from '../liao/composerTranslate.dom.tsx';
  
  const log = createLogger('CompositionInput');
  
-@@ -527,6 +532,22 @@ export function CompositionInput(props: Props): ReactElement {
-       return true;
-     }
+@@ -378,6 +384,22 @@ export function CompositionInput(props: Props): ReactElement {
+     []
+   );
  
-+    // Liao Secure: 1st Enter translates, 2nd Enter sends
++  // Liao Secure: let Liao's sidebar read this box and fill in a reply.
++  // Only the main message box of a chat (it has a conversation and is not an
++  // edit of an earlier message).
++  const liaoConversationId = conversationId ?? undefined;
++  const liaoIsEditing = Boolean(draftEditMessage);
++  useEffect(() => {
++    if (!liaoConversationId || liaoIsEditing) {
++      return undefined;
++    }
++    return liaoRegisterComposer(
++      liaoConversationId,
++      () => quillRef.current?.getText().replace(/\n$/, '') ?? '',
++      text => setContents(text, undefined, true)
++    );
++  }, [liaoConversationId, liaoIsEditing, setContents]);
++
+   const submit = useCallback(() => {
+     const timestamp = Date.now();
+     const quill = quillRef.current;
+@@ -408,6 +430,34 @@ export function CompositionInput(props: Props): ReactElement {
+     return quillRef.current?.hasFocus() ?? false;
+   }, []);
+ 
++  // Liao Secure: Enter and Signal's own send button go the same way: the
++  // first press translates, the second sends. (The button used to call
++  // submit() directly and sent the untranslated text.)
++  const liaoSubmit = useCallback(() => {
++    const quill = quillRef.current;
++    if (!quill) {
++      submit();
++      return;
++    }
 +    const liaoDraft = getTextAndRanges();
 +    if (
 +      liaoHandleEnter({
@@ -629,13 +818,39 @@ index a7a8921..348be77 100644
 +        send: () => submit(),
 +      })
 +    ) {
-+      return false;
++      return;
 +    }
++    submit();
++    // getTextAndRanges reads the editor through refs
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [setContents, submit]);
 +
-     submit();
+   useImperativeHandle(inputApi, () => {
+     return {
+       focus,
+@@ -415,9 +465,9 @@ export function CompositionInput(props: Props): ReactElement {
+       insertEmoji,
+       setContents,
+       reset,
+-      submit,
++      submit: liaoSubmit,
+     };
+-  }, [focus, hasFocus, insertEmoji, reset, setContents, submit]);
++  }, [focus, hasFocus, insertEmoji, reset, setContents, liaoSubmit]);
+ 
+   useEffect(() => {
+     propsRef.current = props;
+@@ -527,7 +577,8 @@ export function CompositionInput(props: Props): ReactElement {
+       return true;
+     }
+ 
+-    submit();
++    // Liao Secure: 1st Enter translates, 2nd Enter sends
++    liaoSubmit();
  
      return false;
-@@ -582,6 +603,13 @@ export function CompositionInput(props: Props): ReactElement {
+   };
+@@ -582,6 +633,13 @@ export function CompositionInput(props: Props): ReactElement {
        }
      }
  
@@ -649,7 +864,7 @@ index a7a8921..348be77 100644
      return true;
    };
  
-@@ -1081,6 +1109,10 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -1081,6 +1139,10 @@ export function CompositionInput(props: Props): ReactElement {
            onClose={() => onCloseLinkPreview?.(conversationId)}
          />
        )}
@@ -722,10 +937,10 @@ index d1e9938..6414ba4 100644
  }
 diff --git a/ts/liao/LiaoMessageTranslation.dom.tsx b/ts/liao/LiaoMessageTranslation.dom.tsx
 new file mode 100644
-index 0000000..ae0eba4
+index 0000000..5819c46
 --- /dev/null
 +++ b/ts/liao/LiaoMessageTranslation.dom.tsx
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,199 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -774,12 +989,16 @@ index 0000000..ae0eba4
 +}: LiaoMessageTranslationProps): JSX.Element | null {
 +  const bridgeState = useLiaoBridgeState();
 +  const settings = bridgeState.settings;
-+  const enabled =
++  // With automatic translation off, a small "Translate" under messages from
++  // the other side translates just that one (only when clicked).
++  const [asked, setAsked] = useState(false);
++  const [attempt, setAttempt] = useState(0);
++  const eligible =
 +    bridgeState.status === 'connected' &&
 +    settings != null &&
-+    settings.autoTranslateIncoming &&
 +    (direction === 'incoming' || settings.translateOwnMessages) &&
 +    text.trim().length > 0;
++  const enabled = eligible && (settings.autoTranslateIncoming || asked);
 +
 +  const ref = useRef<HTMLDivElement>(null);
 +  const [visible, setVisible] = useState(false);
@@ -826,10 +1045,40 @@ index 0000000..ae0eba4
 +    return () => {
 +      cancelled = true;
 +    };
-+  }, [enabled, visible, text, messageId, conversationId, conversationTitle]);
++  }, [enabled, visible, text, messageId, conversationId, conversationTitle, attempt]);
++
++  const linkStyle = {
++    marginTop: 4,
++    padding: 0,
++    border: 0,
++    background: 'none',
++    color: 'inherit',
++    font: 'inherit',
++    fontSize: '0.85em',
++    opacity: 0.6,
++    cursor: 'pointer',
++    textDecoration: 'underline',
++  } as const;
 +
 +  if (!enabled) {
-+    return null;
++    if (!eligible) {
++      return null;
++    }
++    return (
++      <button
++        type="button"
++        className="LiaoMessageTranslation LiaoMessageTranslation--ask"
++        data-liao-translation="ask"
++        style={linkStyle}
++        onClick={event => {
++          event.stopPropagation();
++          setVisible(true);
++          setAsked(true);
++        }}
++      >
++        {liaoText(locale, '翻译', 'Translate')}
++      </button>
++    );
 +  }
 +
 +  let content: string | undefined;
@@ -842,6 +1091,13 @@ index 0000000..ae0eba4
 +    content = `${liaoText(locale, '翻译失败：', 'Not translated: ')}${liaoErrorText(locale, result.error)}`;
 +    isError = true;
 +  }
++  // Errors that can pass (network, timeout, server) get a "Try again".
++  const canRetry =
++    isError &&
++    result !== 'pending' &&
++    result?.error !== 'quota' &&
++    result?.error !== 'unauthorized' &&
++    result?.error !== 'invalid';
 +
 +  return (
 +    <div
@@ -865,15 +1121,31 @@ index 0000000..ae0eba4
 +      }
 +    >
 +      {content}
++      {canRetry ? (
++        <>
++          {' '}
++          <button
++            type="button"
++            data-liao-translation="retry"
++            style={{ ...linkStyle, marginTop: 0 }}
++            onClick={event => {
++              event.stopPropagation();
++              setAttempt(n => n + 1);
++            }}
++          >
++            {liaoText(locale, '重试', 'Try again')}
++          </button>
++        </>
++      ) : null}
 +    </div>
 +  );
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..ee5baa5
+index 0000000..4eec1bb
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,259 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -884,6 +1156,8 @@ index 0000000..ee5baa5
 +import type {
 +  LiaoBridgeApi,
 +  LiaoBridgeState,
++  LiaoComposerAccess,
++  LiaoNotifyRequest,
 +  LiaoPeerLanguageRequest,
 +  LiaoTranslateRequest,
 +  LiaoTranslateResult,
@@ -907,6 +1181,204 @@ index 0000000..ee5baa5
 +  .then((next: LiaoBridgeState) => update(next))
 +  .catch(() => undefined);
 +
++const openListeners = new Set<(conversationId: string) => void>();
++ipcRenderer.on(
++  'liao-bridge:open-conversation',
++  (_event, conversationId: unknown) => {
++    if (typeof conversationId !== 'string') {
++      return;
++    }
++    for (const listener of openListeners) {
++      listener(conversationId);
++    }
++    if (openListeners.size === 0) {
++      window.reduxActions?.conversations?.showConversation({ conversationId });
++    }
++  }
++);
++
++// ---- Liao's sidebar reads the open chat and fills the message box ----
++// Read only what is on screen in the open chat: at most the last 30 messages
++// with text, never the whole history. Liao turns the conversation id into the
++// same hash it uses for translations; names and numbers stay here.
++const READ_LIMIT = 30;
++const TEXT_LIMIT = 4000;
++let composer: LiaoComposerAccess | undefined;
++
++type ReduxLike = { getState: () => any };
++
++function selectedConversationId(store: ReduxLike): string | undefined {
++  const location = store.getState()?.nav?.selectedLocation;
++  const id = location?.details?.conversationId;
++  return typeof id === 'string' && id ? id : undefined;
++}
++
++function readChat(): Record<string, unknown> {
++  const store = window.reduxStore as ReduxLike | undefined;
++  const state = store?.getState();
++  const conversationId = store ? selectedConversationId(store) : undefined;
++  if (!state || !conversationId) {
++    return { ok: true, conversationId: '', selected: '', messages: [] };
++  }
++  const conversation = state.conversations?.conversationLookup?.[conversationId];
++  const ids: ReadonlyArray<string> =
++    state.conversations?.messagesByConversation?.[conversationId]?.messageIds ?? [];
++  const lookup = state.conversations?.messagesLookup ?? {};
++  const now = new Date().toISOString();
++  const messages: Array<Record<string, unknown>> = [];
++  let total = 0;
++  for (let i = ids.length - 1; i >= 0 && messages.length < READ_LIMIT; i -= 1) {
++    const messageId = ids[i];
++    const message = messageId === undefined ? undefined : lookup[messageId];
++    const body = typeof message?.body === 'string' ? message.body.trim() : '';
++    if (
++      !message ||
++      !body ||
++      message.deletedForEveryone ||
++      (message.type !== 'incoming' && message.type !== 'outgoing')
++    ) {
++      continue;
++    }
++    const text = body.length > TEXT_LIMIT ? body.slice(0, TEXT_LIMIT) : body;
++    if (total + text.length > 60000) {
++      break;
++    }
++    total += text.length;
++    const sentAt = Number(message.sent_at ?? message.timestamp);
++    messages.unshift({
++      ref: String(message.id),
++      direction: message.type === 'incoming' ? 'inbound' : 'outbound',
++      observedAt: now,
++      text,
++      ...(Number.isFinite(sentAt) && sentAt > 0
++        ? { sentAt: Math.floor(sentAt / 1000) }
++        : {}),
++    });
++  }
++  const last = messages[messages.length - 1];
++  return {
++    ok: true,
++    conversationId,
++    selected: last ? last.ref : '',
++    messages,
++    direct: conversation?.type !== 'group',
++    title: typeof conversation?.title === 'string' ? conversation.title : '',
++    isMe: conversation?.isMe === true,
++  };
++}
++
++function readComposer(): Record<string, unknown> {
++  const store = window.reduxStore as ReduxLike | undefined;
++  const open = store ? selectedConversationId(store) : undefined;
++  if (!composer || !open || composer.conversationId !== open) {
++    return { present: false, editable: false, text: '' };
++  }
++  return { present: true, editable: true, text: composer.getText() };
++}
++
++function writeComposer(conversationId: unknown, text: unknown): Record<string, unknown> {
++  const store = window.reduxStore as ReduxLike | undefined;
++  const open = store ? selectedConversationId(store) : undefined;
++  if (
++    !composer ||
++    typeof text !== 'string' ||
++    typeof conversationId !== 'string' ||
++    !open ||
++    open !== conversationId ||
++    composer.conversationId !== conversationId
++  ) {
++    return { placed: false, reason: 'not_open' };
++  }
++  const placedText = text.slice(0, TEXT_LIMIT);
++  composer.setText(placedText);
++  composer.markReady(placedText);
++  return { placed: true };
++}
++
++function releaseComposer(conversationId: unknown): Record<string, unknown> {
++  if (!composer || typeof conversationId !== 'string' || composer.conversationId !== conversationId) {
++    return { released: false };
++  }
++  composer.markReady(undefined);
++  return { released: true };
++}
++
++ipcRenderer.on(
++  'liao-bridge:request',
++  (_event, request: { rid?: unknown; op?: unknown; conversationId?: unknown; text?: unknown }) => {
++    let payload: Record<string, unknown>;
++    try {
++      if (request.op === 'readChat') {
++        payload = readChat();
++      } else if (request.op === 'readComposer') {
++        payload = readComposer();
++      } else if (request.op === 'writeComposer') {
++        payload = writeComposer(request.conversationId, request.text);
++      } else if (request.op === 'releaseComposer') {
++        payload = releaseComposer(request.conversationId);
++      } else {
++        payload = { ok: false, reason: 'unknown_op' };
++      }
++    } catch {
++      payload = { ok: false, reason: 'failed' };
++    }
++    ipcRenderer.send('liao-bridge:result', { rid: request.rid, payload });
++  }
++);
++
++// Tell Liao when the open chat changes or a new message arrives in it, so
++// the sidebar reads it again (instead of Liao asking every second).
++let lastChatSignature: string | undefined;
++let chatTimer: ReturnType<typeof setTimeout> | undefined;
++function watchOpenChat(): void {
++  const store = window.reduxStore as (ReduxLike & { subscribe: (l: () => void) => void }) | undefined;
++  if (!store) {
++    setTimeout(watchOpenChat, 1000);
++    return;
++  }
++  store.subscribe(() => {
++    const id = selectedConversationId(store);
++    const ids = id
++      ? store.getState()?.conversations?.messagesByConversation?.[id]?.messageIds
++      : undefined;
++    const signature = [id ?? '', ids?.length ?? 0, ids?.[ids.length - 1] ?? ''].join('|');
++    if (signature === lastChatSignature) {
++      return;
++    }
++    lastChatSignature = signature;
++    if (chatTimer) {
++      clearTimeout(chatTimer);
++    }
++    chatTimer = setTimeout(() => {
++      chatTimer = undefined;
++      ipcRenderer.send('liao-bridge:chat-changed', id ?? '');
++    }, 400);
++  });
++}
++setTimeout(watchOpenChat, 1000);
++
++// Tell Liao whether this account is signed in (chat list) or not (QR page),
++// so the dot next to the account in Liao is right.
++let reportedView: string | undefined;
++function watchSignedIn(): void {
++  const store = window.reduxStore;
++  if (!store) {
++    setTimeout(watchSignedIn, 1000);
++    return;
++  }
++  const check = () => {
++    const view = String(store.getState()?.app?.appView ?? '');
++    if (view === reportedView || (view !== 'Inbox' && view !== 'Installer')) {
++      return;
++    }
++    reportedView = view;
++    ipcRenderer.send('liao-bridge:signed-in', view === 'Inbox');
++  };
++  store.subscribe(check);
++  check();
++}
++setTimeout(watchSignedIn, 1000);
++
 +const api: LiaoBridgeApi = {
 +  getState: () => state,
 +  subscribe: listener => {
@@ -919,15 +1391,26 @@ index 0000000..ee5baa5
 +    ipcRenderer.invoke('liao-bridge:translate', req),
 +  setPeerLanguage: (req: LiaoPeerLanguageRequest): Promise<boolean> =>
 +    ipcRenderer.invoke('liao-bridge:set-peer-language', req),
++  notify: (req: LiaoNotifyRequest): Promise<boolean> =>
++    ipcRenderer.invoke('liao-bridge:notify', req),
++  setComposerAccess: access => {
++    composer = access;
++  },
++  onOpenConversation: listener => {
++    openListeners.add(listener);
++    return () => {
++      openListeners.delete(listener);
++    };
++  },
 +};
 +
 +window.LiaoBridge = api;
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..c8a57be
+index 0000000..f819304
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,402 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -1015,6 +1498,43 @@ index 0000000..c8a57be
 +  );
 +}
 +
++// Text Liao's sidebar placed in the box that is already in the right
++// language: Enter sends it without translating it again.
++let ready: { conversationId: string | undefined; text: string } | undefined;
++let connectingWarned: string | undefined;
++
++function sameDraft(a: string, b: string): boolean {
++  return a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
++}
++
++// The main message box (one per window) tells the Liao link where it is, so
++// Liao's sidebar can read it and fill in a reply it suggested. Nothing is
++// ever sent from here: the user presses Enter.
++export function liaoRegisterComposer(
++  conversationId: string | undefined,
++  getText: () => string,
++  setText: (text: string) => void
++): () => void {
++  const bridge = window.LiaoBridge;
++  if (!bridge) {
++    return () => undefined;
++  }
++  const access = {
++    conversationId,
++    getText,
++    setText,
++    markReady: (text: string | undefined) => {
++      ready = text === undefined ? undefined : { conversationId, text };
++    },
++  };
++  bridge.setComposerAccess(access);
++  return () => {
++    if (window.LiaoBridge === bridge) {
++      bridge.setComposerAccess(undefined);
++    }
++  };
++}
++
 +export type LiaoEnterOptions = Readonly<{
 +  quill: QuillLike;
 +  text: string;
@@ -1041,6 +1561,13 @@ index 0000000..c8a57be
 +    return true; // still translating: swallow the key
 +  }
 +
++  const placed = ready;
++  ready = undefined;
++  if (placed && placed.conversationId === conversationId && sameDraft(placed.text, text)) {
++    // Liao put this in, already in the other side's language: send it.
++    return false;
++  }
++
 +  const entry = applied.get(quill);
 +  if (entry && entry.conversationId === conversationId) {
 +    // 2nd Enter: send what is in the box
@@ -1050,6 +1577,22 @@ index 0000000..c8a57be
 +  if (entry) {
 +    clearApplied(quill);
 +  }
++
++  // Started by Liao but not connected yet (Liao Secure just opened, or Liao
++  // is restarting): do not let the untranslated text go out. Plain Signal
++  // without Liao ('off') sends as usual.
++  // Pressing Enter again on the same text sends it anyway (Liao may be gone).
++  const bridgeStatus = window.LiaoBridge?.getState().status;
++  if (bridgeStatus === 'connecting' && !hasRanges && text.trim()) {
++    if (connectingWarned !== undefined && sameDraft(connectingWarned, text)) {
++      connectingWarned = undefined;
++      return false;
++    }
++    connectingWarned = text;
++    setHint({ kind: 'error', conversationId, error: 'connecting' });
++    return true;
++  }
++  connectingWarned = undefined;
 +
 +  if (!composerEnabled() || hasRanges || !text.trim() || !window.LiaoBridge) {
 +    return false;
@@ -1272,10 +1815,10 @@ index 0000000..c8a57be
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..6ee49fb
+index 0000000..e0d2907
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,168 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -1318,6 +1861,31 @@ index 0000000..6ee49fb
 +  subscribe: (listener: () => void) => () => void;
 +  translate: (req: LiaoTranslateRequest) => Promise<LiaoTranslateResult>;
 +  setPeerLanguage: (req: LiaoPeerLanguageRequest) => Promise<boolean>;
++  // A new message: Liao shows the notification (who, first line) and opens
++  // the chat when it is clicked. Resolves false when Liao is not connected,
++  // so the caller shows Signal's own notification instead.
++  notify: (req: LiaoNotifyRequest) => Promise<boolean>;
++  // Liao asked to open a chat (its notification was clicked).
++  onOpenConversation: (listener: (conversationId: string) => void) => () => void;
++  // The message box of the open chat, registered by the composer, so Liao's
++  // sidebar can read it and put a suggested reply into it (never sends).
++  setComposerAccess: (access: LiaoComposerAccess | undefined) => void;
++}>;
++
++export type LiaoComposerAccess = Readonly<{
++  conversationId: string | undefined;
++  getText: () => string;
++  setText: (text: string) => void;
++  // ready=true: Liao already wrote it in the right language, so the next
++  // Enter sends it as it is. ready=false: the next Enter translates first.
++  markReady: (text: string | undefined) => void;
++}>;
++
++export type LiaoNotifyRequest = Readonly<{
++  conversationId: string;
++  title: string;
++  body: string;
++  isGroup: boolean;
 +}>;
 +
 +export type LiaoPeerLanguageRequest = Readonly<{
@@ -1401,6 +1969,12 @@ index 0000000..6ee49fb
 +      return liaoText(locale, '服务器忙，请稍后再试', 'Server busy, try again later');
 +    case 'timeout':
 +      return liaoText(locale, '翻译超时', 'Translation timed out');
++    case 'connecting':
++      return liaoText(
++        locale,
++        '还没连上 Liao，这句没翻译、也没发出去。再按一次回车就按原文发',
++        'Not connected to Liao yet: nothing was sent. Press Enter again to send it untranslated'
++      );
 +    case 'disconnected':
 +      return liaoText(locale, 'Liao 未连接', 'Liao is not connected');
 +    case 'no_language':
@@ -1413,6 +1987,70 @@ index 0000000..6ee49fb
 +      return liaoText(locale, '翻译暂时不可用', 'Translation unavailable');
 +  }
 +}
+diff --git a/ts/services/notifications.dom.ts b/ts/services/notifications.dom.ts
+index ff12b28..4715424 100644
+--- a/ts/services/notifications.dom.ts
++++ b/ts/services/notifications.dom.ts
+@@ -491,6 +491,59 @@ export class NotificationService {
+ 
+     this.#queuedNotification = null;
+ 
++    // Liao Secure: while Liao is connected, Liao shows the notification (one
++    // per message, with who sent it; clicking opens the chat inside Liao).
++    // Signal's own toast would come on top, and its click goes to sgnl://,
++    // which Liao Secure does not own.
++    const liaoBridge = window.LiaoBridge;
++    if (liaoBridge?.getState().status === 'connected') {
++      if (
++        type === NotificationType.Message ||
++        type === NotificationType.Reaction
++      ) {
++        const content = redactMessageNotificationContent({
++          notificationData: queuedNotificationData,
++          contentSetting: NotificationSetting.NameAndMessage,
++          i18n,
++        });
++        const conversation = window.ConversationController?.get(conversationId);
++        drop(
++          liaoBridge
++            .notify({
++              conversationId,
++              title: content.title,
++              body: content.body,
++              isGroup: conversation?.get('type') === 'group',
++            })
++            .then(
++              shown => {
++                if (!shown) {
++                  this.rawNotify({
++                    conversationId,
++                    type,
++                    title: content.title,
++                    body: content.body,
++                    iconUrl: content.iconUrl,
++                    iconAbsolutePath: content.iconAbsolutePath,
++                    sentAt: queuedNotificationData.sentAt,
++                    messageId: queuedNotificationData.messageId,
++                    storyId: queuedNotificationData.storyId ?? null,
++                    reaction: queuedNotificationData.reaction,
++                    pollVote: queuedNotificationData.pollVote,
++                    silent: !shouldPlayNotificationSound,
++                  });
++                }
++              },
++              () => undefined
++            )
++        );
++        return;
++      }
++      if (type === NotificationType.UnreadReminder) {
++        return;
++      }
++    }
++
+     switch (type) {
+       case NotificationType.Message:
+       case NotificationType.Reaction: {
 diff --git a/ts/util/liaoBrand.std.ts b/ts/util/liaoBrand.std.ts
 new file mode 100644
 index 0000000..5129dfd
