@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..cd3e971
+index 0000000..5260cbe
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,774 @@
+@@ -0,0 +1,780 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -522,6 +522,12 @@ index 0000000..cd3e971
 +  return reply.ok === true;
 +}
 +
++// Started by Liao (it handed us a pipe): Liao docks this window and decides
++// when it is shown, hidden or closed, so the window must not hide itself.
++export function isHostedByLiao(): boolean {
++  return target !== undefined;
++}
++
 +export function reportUnread(total: number): void {
 +  if (!Number.isFinite(total) || total < 0) {
 +    return;
@@ -779,19 +785,40 @@ index 0000000..cd3e971
 +  }
 +}
 diff --git a/app/main.main.ts b/app/main.main.ts
-index e8cfc1d..3b5d2d5 100644
+index e8cfc1d..4aba5fc 100644
 --- a/app/main.main.ts
 +++ b/app/main.main.ts
-@@ -39,6 +39,8 @@ import type {
+@@ -39,6 +39,12 @@ import type {
  import { z } from 'zod';
  
  import { packageJson } from '../ts/util/packageJson.main.ts';
 +import { getLiaoAppName } from '../ts/util/liaoBrand.std.ts';
-+import { reportUnread as liaoReportUnread, startLiaoBridge } from './liao_bridge.main.ts';
++import {
++  isHostedByLiao,
++  reportUnread as liaoReportUnread,
++  startLiaoBridge,
++} from './liao_bridge.main.ts';
  import * as GlobalErrors from './global_errors.main.ts';
  import { setup as setupCrashReports } from './crashReports.main.ts';
  import { setup as setupSpellChecker } from './spell_check.main.ts';
-@@ -2254,6 +2256,8 @@ electronProtocol.registerSchemesAsPrivileged([
+@@ -913,6 +919,16 @@ async function createWindow() {
+     // Prevent the shutdown
+     e.preventDefault();
+ 
++    // Liao Secure inside Liao: the close button, Alt+F4 or Ctrl+W must not
++    // hide the window. Hidden by Signal itself, the docked window stops
++    // drawing (Liao shows it again from outside, which Chromium does not see):
++    // the chat list froze and new messages never appeared. Liao ends this
++    // process itself when it quits or puts the account to sleep.
++    if (isHostedByLiao()) {
++      log.info('close event: ignored, the window belongs to Liao');
++      return;
++    }
++
+     // Disable media playback
+     mainWindow.webContents.send('set-media-playback-disabled', true);
+ 
+@@ -2254,6 +2270,8 @@ electronProtocol.registerSchemesAsPrivileged([
  // Some APIs can only be used after this event occurs.
  let ready = false;
  app.on('ready', async () => {
@@ -800,7 +827,7 @@ index e8cfc1d..3b5d2d5 100644
    dns.setFallback(await getDNSFallback());
    if (DISABLE_IPV6) {
      dns.setIPv6Enabled(false);
-@@ -2819,27 +2823,13 @@ app.on(
+@@ -2819,27 +2837,13 @@ app.on(
    }
  );
  
@@ -832,7 +859,7 @@ index e8cfc1d..3b5d2d5 100644
  });
  
  ipc.on('remove-setup-menu-items', () => {
-@@ -3011,7 +3001,7 @@ ipc.on('get-config', async event => {
+@@ -3011,7 +3015,7 @@ ipc.on('get-config', async event => {
    const theme = await getResolvedThemeSetting();
  
    const parsed = safeParseLoose(rendererConfigSchema, {
@@ -2130,10 +2157,10 @@ index 0000000..a78a1f7
 +window.LiaoBridge = api;
 diff --git a/ts/liao/broadcast.preload.ts b/ts/liao/broadcast.preload.ts
 new file mode 100644
-index 0000000..177e1c6
+index 0000000..5478335
 --- /dev/null
 +++ b/ts/liao/broadcast.preload.ts
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,380 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -2290,12 +2317,19 @@ index 0000000..177e1c6
 +      continue;
 +    }
 +    const title = String(c.title ?? '').trim();
++    const problem = postProblem(c.id);
 +    chats.push({
 +      conversationId: c.id,
 +      title: title.slice(0, 200),
 +      kind: isMe ? 'self' : isGroup ? 'group' : 'person',
 +      isNumber: !isGroup && !isMe && looksLikeNumber(title),
-+      canPost: postProblem(c.id) === '',
++      canPost: problem === '',
++      // We left this group (or were removed): Liao hides it from broadcast
++      // lists. Admin-only groups we are still in stay listed, greyed out.
++      left:
++        isGroup &&
++        (problem === 'left_group' ||
++          window.ConversationController.get(c.id)?.attributes.left === true),
 +      unread:
 +        Math.max(0, Number(c.unreadCount) || 0) + (c.markedUnread ? 1 : 0),
 +      archived: c.isArchived === true,
