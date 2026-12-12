@@ -28,12 +28,26 @@ One JSON object per line, UTF-8. Requests carry an `id`; the reply carries the s
 | Secure → Liao | `notify` | `chatKey` (same hash as `conversationKey`), `title` (chat name), `body` (start of the message, up to 500 characters), `isGroup` | none |
 | Liao → Secure | `settings` | `settings` | none |
 | Liao → Secure | `openChat` | `chatKey` (from an earlier `notify`) | none |
+| Secure → Liao | `chatChanged` | `chatKey` of the chat now open (sent when the open chat changes or gets a new message, at most every 400 ms) | none |
+| Liao → Secure | `request` | `rid` (Liao's own id), `op`, and the op's arguments (below) | Secure sends back `{ type: "result", rid, payload }` within 5 seconds, or nothing |
+| Secure → Liao | `result` | `rid`, `payload` | none |
 
 `settings`: `{ myLanguage, autoTranslateIncoming, composerTranslate, translateOwnMessages }`. `translateOwnMessages` is for testing in Note to Self only; Liao leaves it off.
 
 `error` values: `quota` (balance empty), `unauthorized` (not signed in to Liao), `network`, `server`, `timeout`, `unavailable`, `invalid`, `no_language` (outgoing only: Liao does not know the other side's language yet).
 
 Liao chooses the target language: for `incoming` the user's language; for `outgoing` the other side's language for that conversation. Liao learns it by itself: when an incoming message turns out to be in another language, Liao remembers that language for the conversation. The user can also pick it in the line above the message box (`setPeerLanguage`); a picked language always wins over a learned one. While Liao does not know it, the first Enter sends the text as typed (the same rule Liao uses on its other platforms) and the line above the box offers the picker.
+
+## Requests from Liao
+
+Liao's sidebar (reply suggestions, phrases, "this person") reads the open chat and fills the message box through `request`. Liao Secure never sends anything because of a request: placing text only fills the box, and the user still presses Enter.
+
+| `op` | Arguments | `payload` |
+|---|---|---|
+| `readChat` | none | `{ ok, conversation (chat hash), selected, direct, title, messages: [{ ref, direction: "inbound" or "outbound", observedAt, sentAt?, text }] }`: the last 30 text messages of the open chat, up to 4000 characters each and 60000 in all. `{ ok: false, error: "not_open" }` when no chat is open |
+| `readComposer` | none | `{ ok, conversation, text }` |
+| `writeComposer` | `conversation` (chat hash), `text` | `{ ok }`, or `{ ok: false, error: "other_conversation" }` if another chat is open. The placed text counts as ready: the next Enter sends it as it is, without translating it again |
+| `releaseComposer` | `conversation` | `{ ok }`: the placed text is no longer "ready", so the next Enter translates first |
 
 ## Notifications
 
