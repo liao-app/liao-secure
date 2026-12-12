@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..abd504f
+index 0000000..ce22e72
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,428 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -31,6 +31,7 @@ index 0000000..abd504f
 +import type {
 +  LiaoBridgeSettings,
 +  LiaoBridgeState,
++  LiaoPeerLanguageRequest,
 +  LiaoTranslateRequest,
 +  LiaoTranslateResult,
 +} from '../ts/liao/types.std.ts';
@@ -356,6 +357,10 @@ index 0000000..abd504f
 +          typeof reply.sourceLanguage === 'string'
 +            ? reply.sourceLanguage
 +            : undefined,
++        targetLanguage:
++          typeof reply.targetLanguage === 'string'
++            ? reply.targetLanguage
++            : undefined,
 +      };
 +      if (key) {
 +        cache.set(key, { t: reply.translated, s: result.sourceLanguage });
@@ -379,6 +384,27 @@ index 0000000..abd504f
 +  }
 +}
 +
++// The user picked the contact's language above the message box. Liao keeps it
++// (per conversation, by hash), so it is used from the next message on.
++export async function setPeerLanguage(
++  req: LiaoPeerLanguageRequest
++): Promise<boolean> {
++  if (state.status !== 'connected') {
++    return false;
++  }
++  const language = String(req.language ?? '');
++  if (!/^[A-Za-z]{2,3}(-[A-Za-z]{4})?(-[A-Za-z]{2})?$/.test(language)) {
++    return false;
++  }
++  const reply = await request({
++    type: 'setPeerLanguage',
++    conversationKey: conversationKey(req.conversationId),
++    conversationTitle: req.conversationTitle ?? '',
++    language,
++  });
++  return reply.ok === true;
++}
++
 +export function reportUnread(total: number): void {
 +  if (!Number.isFinite(total) || total < 0) {
 +    return;
@@ -394,6 +420,10 @@ index 0000000..abd504f
 +  ipcMain.handle(
 +    'liao-bridge:translate',
 +    (_event, req: LiaoTranslateRequest) => translate(req)
++  );
++  ipcMain.handle(
++    'liao-bridge:set-peer-language',
++    (_event, req: LiaoPeerLanguageRequest) => setPeerLanguage(req)
 +  );
 +  if (target) {
 +    log.info('Liao bridge configured, connecting');
@@ -567,7 +597,7 @@ index b6a56d0..f7b3aa0 100644
      </>
    );
 diff --git a/ts/components/CompositionInput.dom.tsx b/ts/components/CompositionInput.dom.tsx
-index a7a8921..52b914e 100644
+index a7a8921..348be77 100644
 --- a/ts/components/CompositionInput.dom.tsx
 +++ b/ts/components/CompositionInput.dom.tsx
 @@ -94,6 +94,11 @@ import { tw } from '../axo/tw.dom.tsx';
@@ -582,7 +612,7 @@ index a7a8921..52b914e 100644
  
  const log = createLogger('CompositionInput');
  
-@@ -527,6 +532,21 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -527,6 +532,22 @@ export function CompositionInput(props: Props): ReactElement {
        return true;
      }
  
@@ -596,6 +626,7 @@ index a7a8921..52b914e 100644
 +        conversationId: propsRef.current.conversationId ?? undefined,
 +        conversationTitle: undefined,
 +        setText: liaoText => setContents(liaoText, undefined, true),
++        send: () => submit(),
 +      })
 +    ) {
 +      return false;
@@ -604,7 +635,7 @@ index a7a8921..52b914e 100644
      submit();
  
      return false;
-@@ -582,6 +602,13 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -582,6 +603,13 @@ export function CompositionInput(props: Props): ReactElement {
        }
      }
  
@@ -618,7 +649,7 @@ index a7a8921..52b914e 100644
      return true;
    };
  
-@@ -1081,6 +1108,10 @@ export function CompositionInput(props: Props): ReactElement {
+@@ -1081,6 +1109,10 @@ export function CompositionInput(props: Props): ReactElement {
            onClose={() => onCloseLinkPreview?.(conversationId)}
          />
        )}
@@ -839,10 +870,10 @@ index 0000000..ae0eba4
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..c727bb8
+index 0000000..ee5baa5
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,48 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -853,6 +884,7 @@ index 0000000..c727bb8
 +import type {
 +  LiaoBridgeApi,
 +  LiaoBridgeState,
++  LiaoPeerLanguageRequest,
 +  LiaoTranslateRequest,
 +  LiaoTranslateResult,
 +} from './types.std.ts';
@@ -885,15 +917,17 @@ index 0000000..c727bb8
 +  },
 +  translate: (req: LiaoTranslateRequest): Promise<LiaoTranslateResult> =>
 +    ipcRenderer.invoke('liao-bridge:translate', req),
++  setPeerLanguage: (req: LiaoPeerLanguageRequest): Promise<boolean> =>
++    ipcRenderer.invoke('liao-bridge:set-peer-language', req),
 +};
 +
 +window.LiaoBridge = api;
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..e32102b
+index 0000000..96d61f2
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,341 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -904,6 +938,9 @@ index 0000000..e32102b
 +//   2nd Enter  -> Signal sends what is in the box (the user may have edited it).
 +//   Esc        -> back to the original text.
 +//   Failure    -> the text stays as typed, the reason is shown, nothing is sent.
++//   Unknown contact language -> sent as typed (same rule as Liao on the other
++//                 platforms: Liao learns the language from the contact's
++//                 messages); the hint offers to pick the language.
 +//
 +// When Liao is not connected, or the composer translation is switched off in
 +// Liao, Enter behaves exactly as in Signal.
@@ -911,7 +948,12 @@ index 0000000..e32102b
 +import { useSyncExternalStore } from 'react';
 +import type { JSX } from 'react';
 +
-+import { liaoErrorText, liaoText } from './types.std.ts';
++import {
++  LIAO_PEER_LANGUAGES,
++  liaoErrorText,
++  liaoLanguageName,
++  liaoText,
++} from './types.std.ts';
 +
 +type QuillLike = {
 +  on: (event: 'text-change', handler: () => void) => unknown;
@@ -921,8 +963,20 @@ index 0000000..e32102b
 +
 +type Hint = Readonly<
 +  | { kind: 'pending'; conversationId: string | undefined }
-+  | { kind: 'applied'; conversationId: string | undefined; original: string }
++  | {
++      kind: 'applied';
++      conversationId: string | undefined;
++      conversationTitle: string | undefined;
++      original: string;
++      targetLanguage: string | undefined;
++    }
 +  | { kind: 'error'; conversationId: string | undefined; error: string | undefined }
++  | {
++      kind: 'nolang';
++      conversationId: string | undefined;
++      conversationTitle: string | undefined;
++      picked: string | undefined;
++    }
 +>;
 +
 +type Applied = {
@@ -968,12 +1022,20 @@ index 0000000..e32102b
 +  conversationId: string | undefined;
 +  conversationTitle: string | undefined;
 +  setText: (text: string) => void;
++  send: () => void;
 +}>;
 +
 +/** Returns true when Liao handled the Enter and Signal must not send. */
 +export function liaoHandleEnter(options: LiaoEnterOptions): boolean {
-+  const { quill, text, hasRanges, conversationId, conversationTitle, setText } =
-+    options;
++  const {
++    quill,
++    text,
++    hasRanges,
++    conversationId,
++    conversationTitle,
++    setText,
++    send,
++  } = options;
 +
 +  if (busy.has(quill)) {
 +    return true; // still translating: swallow the key
@@ -1016,7 +1078,17 @@ index 0000000..e32102b
 +          original: text,
 +          stop: () => quill.off('text-change', onChange),
 +        });
-+        setHint({ kind: 'applied', conversationId, original: text });
++        setHint({
++          kind: 'applied',
++          conversationId,
++          conversationTitle,
++          original: text,
++          targetLanguage: result.targetLanguage,
++        });
++      } else if (result.error === 'no_language') {
++        // Liao does not know the contact's language yet: send as typed.
++        setHint({ kind: 'nolang', conversationId, conversationTitle, picked: undefined });
++        send();
 +      } else {
 +        setHint({ kind: 'error', conversationId, error: result.error });
 +      }
@@ -1067,7 +1139,32 @@ index 0000000..e32102b
 +  }
 +
 +  let text: string;
-+  if (current.kind === 'pending') {
++  let picker: JSX.Element | null = null;
++  if (current.kind === 'nolang' || current.kind === 'applied') {
++    picker = (
++      <LiaoPeerLanguagePicker
++        conversationId={current.conversationId}
++        conversationTitle={current.conversationTitle}
++        locale={locale}
++        value={
++          current.kind === 'applied' ? current.targetLanguage : current.picked
++        }
++      />
++    );
++  }
++  if (current.kind === 'nolang') {
++    text = current.picked
++      ? liaoText(
++          locale,
++          `下一句起翻成${liaoLanguageName(locale, current.picked)}`,
++          `From the next message: ${liaoLanguageName(locale, current.picked)}`
++        )
++      : liaoText(
++          locale,
++          '还不知道对方说什么语言，原文已发出 · 对方语言：',
++          'Contact language unknown, sent as typed · Contact language: '
++        );
++  } else if (current.kind === 'pending') {
 +    text = liaoText(locale, '正在翻译…', 'Translating…');
 +  } else if (current.kind === 'applied') {
 +    const original =
@@ -1076,8 +1173,8 @@ index 0000000..e32102b
 +        : current.original;
 +    text = `${liaoText(locale, '原文：', 'Original: ')}${original}  ·  ${liaoText(
 +      locale,
-+      '再按回车发送，Esc 恢复原文',
-+      'Enter to send, Esc for the original'
++      '再按回车发送，Esc 恢复原文 · 对方语言：',
++      'Enter to send, Esc for the original · Contact language: '
 +    )}`;
 +  } else {
 +    text = `${liaoText(locale, '没有发送，翻译失败：', 'Not sent, translation failed: ')}${liaoErrorText(
@@ -1092,24 +1189,92 @@ index 0000000..e32102b
 +      data-liao-hint={current.kind}
 +      dir="auto"
 +      style={{
++        display: 'flex',
++        alignItems: 'center',
++        gap: '6px',
 +        padding: '4px 12px',
 +        fontSize: '12px',
-+        opacity: 0.75,
-+        whiteSpace: 'nowrap',
-+        overflow: 'hidden',
-+        textOverflow: 'ellipsis',
 +      }}
 +    >
-+      {text}
++      <span
++        style={{
++          opacity: 0.75,
++          whiteSpace: 'nowrap',
++          overflow: 'hidden',
++          textOverflow: 'ellipsis',
++          minWidth: 0,
++        }}
++      >
++        {text}
++      </span>
++      {picker}
 +    </div>
++  );
++}
++
++function LiaoPeerLanguagePicker({
++  conversationId,
++  conversationTitle,
++  locale,
++  value,
++}: Readonly<{
++  conversationId: string | undefined;
++  conversationTitle: string | undefined;
++  locale: string | undefined;
++  value: string | undefined;
++}>): JSX.Element {
++  const known = LIAO_PEER_LANGUAGES.find(
++    l =>
++      value !== undefined &&
++      l.code.toLowerCase().split('-')[0] === value.toLowerCase().split('-')[0]
++  );
++  return (
++    <select
++      className="LiaoPeerLanguagePicker"
++      aria-label={liaoText(locale, '对方语言', 'Contact language')}
++      value={known?.code ?? ''}
++      onChange={event => {
++        const language = event.target.value;
++        if (!language || !window.LiaoBridge) {
++          return;
++        }
++        window.LiaoBridge.setPeerLanguage({
++          conversationId,
++          conversationTitle,
++          language,
++        }).then(
++          ok => {
++            if (ok) {
++              setHint({
++                kind: 'nolang',
++                conversationId,
++                conversationTitle,
++                picked: language,
++              });
++            }
++          },
++          () => undefined
++        );
++      }}
++      style={{ fontSize: '12px', flexShrink: 0 }}
++    >
++      <option value="" disabled>
++        {liaoText(locale, '选择', 'Choose')}
++      </option>
++      {LIAO_PEER_LANGUAGES.map(l => (
++        <option key={l.code} value={l.code}>
++          {liaoText(locale, l.zh, l.en)}
++        </option>
++      ))}
++    </select>
 +  );
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..1424f61
+index 0000000..6ee49fb
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,137 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -1139,9 +1304,11 @@ index 0000000..1424f61
 +  ok: boolean;
 +  translated?: string;
 +  sourceLanguage?: string;
++  // outgoing only: the language Liao translated into (the contact's language)
++  targetLanguage?: string;
 +  cached?: boolean;
 +  // quota | network | server | unauthorized | timeout | disconnected |
-+  // invalid | unavailable
++  // invalid | unavailable | no_language
 +  error?: string;
 +}>;
 +
@@ -1149,7 +1316,55 @@ index 0000000..1424f61
 +  getState: () => LiaoBridgeState;
 +  subscribe: (listener: () => void) => () => void;
 +  translate: (req: LiaoTranslateRequest) => Promise<LiaoTranslateResult>;
++  setPeerLanguage: (req: LiaoPeerLanguageRequest) => Promise<boolean>;
 +}>;
++
++export type LiaoPeerLanguageRequest = Readonly<{
++  conversationId?: string;
++  conversationTitle?: string;
++  language: string;
++}>;
++
++// Languages offered in the composer when Liao does not know the contact's
++// language yet. Liao learns it by itself from the contact's messages.
++export const LIAO_PEER_LANGUAGES: ReadonlyArray<
++  Readonly<{ code: string; zh: string; en: string }>
++> = [
++  { code: 'en', zh: '英语', en: 'English' },
++  { code: 'ja', zh: '日语', en: 'Japanese' },
++  { code: 'ko', zh: '韩语', en: 'Korean' },
++  { code: 'th', zh: '泰语', en: 'Thai' },
++  { code: 'vi', zh: '越南语', en: 'Vietnamese' },
++  { code: 'id', zh: '印尼语', en: 'Indonesian' },
++  { code: 'ms', zh: '马来语', en: 'Malay' },
++  { code: 'ru', zh: '俄语', en: 'Russian' },
++  { code: 'es', zh: '西班牙语', en: 'Spanish' },
++  { code: 'pt', zh: '葡萄牙语', en: 'Portuguese' },
++  { code: 'fr', zh: '法语', en: 'French' },
++  { code: 'de', zh: '德语', en: 'German' },
++  { code: 'it', zh: '意大利语', en: 'Italian' },
++  { code: 'ar', zh: '阿拉伯语', en: 'Arabic' },
++  { code: 'tr', zh: '土耳其语', en: 'Turkish' },
++  { code: 'hi', zh: '印地语', en: 'Hindi' },
++  { code: 'zh-CN', zh: '中文', en: 'Chinese' },
++];
++
++export function liaoLanguageName(
++  locale: string | undefined,
++  code: string | undefined
++): string {
++  if (!code) {
++    return '';
++  }
++  const primary = code.toLowerCase().split('-')[0];
++  const found =
++    LIAO_PEER_LANGUAGES.find(l => l.code.toLowerCase() === code.toLowerCase()) ??
++    LIAO_PEER_LANGUAGES.find(l => l.code.toLowerCase().split('-')[0] === primary);
++  if (!found) {
++    return code;
++  }
++  return liaoText(locale, found.zh, found.en);
++}
 +
 +declare global {
 +  // oxlint-disable-next-line typescript/consistent-type-definitions
@@ -1187,6 +1402,12 @@ index 0000000..1424f61
 +      return liaoText(locale, '翻译超时', 'Translation timed out');
 +    case 'disconnected':
 +      return liaoText(locale, 'Liao 未连接', 'Liao is not connected');
++    case 'no_language':
++      return liaoText(
++        locale,
++        '先在 Liao 里设置这个会话的对方语言',
++        'Set the contact language in Liao first'
++      );
 +    default:
 +      return liaoText(locale, '翻译暂时不可用', 'Translation unavailable');
 +  }

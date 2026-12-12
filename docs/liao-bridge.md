@@ -21,22 +21,23 @@ One JSON object per line, UTF-8. Requests carry an `id`; the reply carries the s
 | Direction | `type` | Fields | Reply |
 |---|---|---|---|
 | Secure → Liao | `hello` | `key`, `bridgeVersion` (1), `signalVersion` | `{ id, ok: true, settings }` or `{ id, ok: false, error }` (then the pipe is closed) |
-| Secure → Liao | `translate` | `text`, `direction` (`incoming` = from the other side, into my language; `outgoing` = what I am about to send, into the other side's language), `conversationKey` (SHA-256 of the Signal conversation id, no names or numbers), `conversationTitle` (display only, may be empty) | `{ id, ok: true, translated, sourceLanguage? }` or `{ id, ok: false, error }` |
+| Secure → Liao | `translate` | `text`, `direction` (`incoming` = from the other side, into my language; `outgoing` = what I am about to send, into the other side's language), `conversationKey` (SHA-256 of the Signal conversation id, no names or numbers), `conversationTitle` (display only, may be empty) | `{ id, ok: true, translated, sourceLanguage?, targetLanguage }` or `{ id, ok: false, error }` |
+| Secure → Liao | `setPeerLanguage` | `conversationKey`, `conversationTitle`, `language` (a code such as `en`, `pt-BR`) | `{ id, ok }` |
 | Secure → Liao | `unread` | `total` | none |
 | Liao → Secure | `settings` | `settings` | none |
 
 `settings`: `{ myLanguage, autoTranslateIncoming, composerTranslate, translateOwnMessages }`. `translateOwnMessages` is for testing in Note to Self only; Liao leaves it off.
 
-`error` values: `quota` (balance empty), `unauthorized` (not signed in to Liao), `network`, `server`, `timeout`, `unavailable`.
+`error` values: `quota` (balance empty), `unauthorized` (not signed in to Liao), `network`, `server`, `timeout`, `unavailable`, `invalid`, `no_language` (outgoing only: Liao does not know the other side's language yet).
 
-Liao chooses the target language: for `outgoing` the "other side's language" set for that conversation in Liao (or detected), for `incoming` the user's language.
+Liao chooses the target language: for `incoming` the user's language; for `outgoing` the other side's language for that conversation. Liao learns it by itself: when an incoming message turns out to be in another language, Liao remembers that language for the conversation. The user can also pick it in the line above the message box (`setPeerLanguage`); a picked language always wins over a learned one. While Liao does not know it, the first Enter sends the text as typed (the same rule Liao uses on its other platforms) and the line above the box offers the picker.
 
 ## Limits
 
 - At most 4 translations in flight, 20 seconds each.
 - Incoming messages are translated only once their bubble is on screen, never the whole history.
 - Translations of incoming messages are cached in the account's data folder (`liao-translations.bin`), encrypted with the Windows user's key; reopening the chat does not translate or charge again.
-- Nothing is ever sent automatically: the first Enter translates, only the second Enter sends.
+- Nothing translated is ever sent automatically: the first Enter translates, only the second Enter sends. (Only when no language is known does the first Enter send, and then it sends exactly what was typed.)
 
 ## Testing without Liao
 

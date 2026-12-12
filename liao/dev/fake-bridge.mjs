@@ -71,6 +71,9 @@ const server = createServer(socket => {
               : { id: m.id, ok: true, translated: `【译】${m.text}`, sourceLanguage: 'auto' }
           );
         }, delay);
+      } else if (m.type === 'setPeerLanguage') {
+        console.log(`peer language ${m.language} conv=${String(m.conversationKey).slice(0, 8)}`);
+        reply({ id: m.id, ok: true });
       } else if (m.type === 'unread') {
         if (m.total !== unread) {
           unread = m.total;
