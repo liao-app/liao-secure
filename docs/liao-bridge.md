@@ -44,10 +44,12 @@ Liao's sidebar (reply suggestions, phrases, "this person") reads the open chat a
 
 | `op` | Arguments | `payload` |
 |---|---|---|
-| `readChat` | none | `{ ok, conversation (chat hash), selected, direct, title, messages: [{ ref, direction: "inbound" or "outbound", observedAt, sentAt?, text }] }`: the last 30 text messages of the open chat, up to 4000 characters each and 60000 in all. `{ ok: false, error: "not_open" }` when no chat is open |
-| `readComposer` | none | `{ ok, conversation, text }` |
-| `writeComposer` | `conversation` (chat hash), `text` | `{ ok }`, or `{ ok: false, error: "other_conversation" }` if another chat is open. The placed text counts as ready: the next Enter sends it as it is, without translating it again |
-| `releaseComposer` | `conversation` | `{ ok }`: the placed text is no longer "ready", so the next Enter translates first |
+| `readChat` | none | `{ ok, conversation (chat hash), selected, direct, title, messages: [{ ref, direction: "inbound" or "outbound", observedAt, sentAt?, text }] }`: the last 30 text messages of the open chat, up to 4000 characters each and 60000 in all. With no chat open, `messages` is empty and `conversation` is `""` |
+| `readComposer` | none | `{ present, editable, text }` |
+| `writeComposer` | `conversation` (chat hash), `text` | `{ placed: true }`, or `{ placed: false, reason: "not_open" }` if that chat is not the one open. The placed text counts as ready: the next Enter sends it as it is, without translating it again |
+| `releaseComposer` | `conversation` | `{ released }`: the placed text is no longer "ready", so the next Enter translates first |
+
+An unknown `op` answers `{ ok: false, reason: "unknown_op" }`.
 
 ## Notifications
 
