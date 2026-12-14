@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..56c4371
+index 0000000..57594fe
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,857 @@
+@@ -0,0 +1,891 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -223,6 +223,23 @@ index 0000000..56c4371
 +      if (rendererContents && !rendererContents.isDestroyed()) {
 +        rendererContents.send('liao-bridge:composer-panel', panel);
 +      }
++    }
++  } else if (message.type === 'contactNote') {
++    // The customer note Liao keeps for one chat (its hashed key), shown next
++    // to the name in the header of that chat.
++    const chatKey = typeof message.chatKey === 'string' ? message.chatKey : '';
++    const conversationId =
++      notifiedChats.get(chatKey) ?? listedChats.get(chatKey) ?? '';
++    if (conversationId && rendererContents && !rendererContents.isDestroyed()) {
++      const text = (value: unknown, max: number) =>
++        typeof value === 'string' ? value.slice(0, max) : '';
++      rendererContents.send('liao-bridge:contact-note', {
++        conversationId,
++        text: text(message.text, 500),
++        addLabel: text(message.addLabel, 40),
++        tip: text(message.tip, 200),
++        editLabel: text(message.editLabel, 40),
++      });
 +    }
 +  } else if (
 +    message.type === 'openChat' &&
@@ -786,6 +803,23 @@ index 0000000..56c4371
 +          : '',
 +    });
 +  });
++  ipcMain.on('liao-bridge:contact-note-edit', (event, edit: unknown) => {
++    const value = edit as { conversationId?: unknown; text?: unknown } | undefined;
++    if (
++      event.sender !== rendererContents ||
++      state.status !== 'connected' ||
++      typeof value?.conversationId !== 'string' ||
++      !value.conversationId ||
++      typeof value.text !== 'string'
++    ) {
++      return;
++    }
++    send({
++      type: 'contactNoteEdited',
++      chatKey: rememberChat(value.conversationId),
++      text: value.text.slice(0, 500),
++    });
++  });
 +  ipcMain.on('liao-bridge:hint-action', (event, action: unknown) => {
 +    if (
 +      event.sender !== rendererContents ||
@@ -1330,6 +1364,34 @@ index a7a8921..9140ab6 100644
        {children}
        {isViewOnceActive && (
          <div className="module-composition-input__view-once-placeholder">
+diff --git a/ts/components/conversation/ConversationHeader.dom.tsx b/ts/components/conversation/ConversationHeader.dom.tsx
+index 1b7fde8..fff692b 100644
+--- a/ts/components/conversation/ConversationHeader.dom.tsx
++++ b/ts/components/conversation/ConversationHeader.dom.tsx
+@@ -64,6 +64,7 @@ import { AxoIconButton } from '../../axo/AxoIconButton.dom.tsx';
+ import { AxoButton } from '../../axo/AxoButton.dom.tsx';
+ import { AxoConfirmDialog } from '../../axo/dialogs/AxoConfirmDialog.dom.tsx';
+ import { getControlOrAltKey } from '../../hooks/useKeyboardShortcuts.dom.tsx';
++import { LiaoContactNote } from '../../liao/LiaoContactNote.dom.tsx';
+ 
+ function HeaderInfoTitle({
+   name,
+@@ -614,6 +615,7 @@ function HeaderContent({
+             {contents}
+           </button>
+         </div>
++        <LiaoContactNote conversationId={conversation.id} />
+       </div>
+     );
+   }
+@@ -622,6 +624,7 @@ function HeaderContent({
+     <div className="module-ConversationHeader__header">
+       {avatar}
+       {contents}
++      <LiaoContactNote conversationId={conversation.id} />
+     </div>
+   );
+ }
 diff --git a/ts/components/conversation/Message.dom.tsx b/ts/components/conversation/Message.dom.tsx
 index 7c0f5da..0fc6032 100644
 --- a/ts/components/conversation/Message.dom.tsx
@@ -1404,6 +1466,160 @@ index d1e9938..6414ba4 100644
      </div>
    );
  }
+diff --git a/ts/liao/LiaoContactNote.dom.tsx b/ts/liao/LiaoContactNote.dom.tsx
+new file mode 100644
+index 0000000..946d089
+--- /dev/null
++++ b/ts/liao/LiaoContactNote.dom.tsx
+@@ -0,0 +1,148 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure: the customer note next to the chat's name in the header
++// (2026-12-15, a customer asked "可以给客户备注吗"). One grey line, cut off
++// when long (full text on hover); click to edit in place, Enter or clicking
++// away saves, Shift+Enter is a new line, Esc keeps it as it was. Before any
++// note there is a faint "加备注". The note itself lives in Liao on this
++// computer (the same note as on Liao's "这个人" page); Liao sends it here for
++// the open chat and gets the edit back. Never sent anywhere else.
++
++import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
++import type { JSX, KeyboardEvent } from 'react';
++
++import type { LiaoContactNote as Note } from './types.std.ts';
++
++function subscribe(listener: () => void): () => void {
++  return window.LiaoBridge?.subscribeContactNote(listener) ?? (() => undefined);
++}
++
++function current(): Note | undefined {
++  return window.LiaoBridge?.getState().status === 'connected'
++    ? window.LiaoBridge?.getContactNote()
++    : undefined;
++}
++
++export function LiaoContactNote({
++  conversationId,
++}: Readonly<{ conversationId: string }>): JSX.Element | null {
++  const note = useSyncExternalStore(subscribe, current);
++  const [editing, setEditing] = useState(false);
++  const [draft, setDraft] = useState('');
++  const box = useRef<HTMLTextAreaElement | null>(null);
++  const done = useRef(false);
++
++  // Switching chats while editing: drop the edit (it belongs to that chat).
++  useEffect(() => {
++    setEditing(false);
++  }, [conversationId]);
++
++  useEffect(() => {
++    if (editing && box.current) {
++      box.current.focus();
++      const end = box.current.value.length;
++      box.current.setSelectionRange(end, end);
++    }
++  }, [editing]);
++
++  if (!note || note.conversationId !== conversationId) {
++    return null;
++  }
++
++  const finish = (keep: boolean) => {
++    if (done.current) {
++      return;
++    }
++    done.current = true;
++    setEditing(false);
++    const value = draft.replace(/\s+$/, '').slice(0, 500);
++    if (keep && value !== note.text) {
++      window.LiaoBridge?.saveContactNote(conversationId, value);
++    }
++  };
++
++  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
++    event.stopPropagation();
++    if (event.key === 'Escape') {
++      event.preventDefault();
++      finish(false);
++      return;
++    }
++    if (
++      event.key === 'Enter' &&
++      !event.shiftKey &&
++      !event.nativeEvent.isComposing &&
++      event.keyCode !== 229
++    ) {
++      event.preventDefault();
++      finish(true);
++    }
++  };
++
++  if (editing) {
++    return (
++      <textarea
++        ref={box}
++        aria-label={note.editLabel}
++        maxLength={500}
++        rows={1}
++        value={draft}
++        onChange={event => setDraft(event.target.value)}
++        onKeyDown={onKeyDown}
++        onBlur={() => finish(true)}
++        style={{
++          alignSelf: 'center',
++          marginInlineStart: 8,
++          width: 260,
++          minHeight: 24,
++          maxHeight: 96,
++          resize: 'none',
++          padding: '2px 8px',
++          borderRadius: 6,
++          outline: 'none',
++          font: 'inherit',
++          fontSize: 13,
++          color: 'inherit',
++          background: 'transparent',
++          border: '1px solid currentColor',
++          opacity: 0.85,
++        }}
++      />
++    );
++  }
++
++  const text = note.text.replace(/\s+/g, ' ');
++  return (
++    <button
++      type="button"
++      title={note.text || note.tip}
++      onClick={event => {
++        event.stopPropagation();
++        done.current = false;
++        setDraft(note.text);
++        setEditing(true);
++      }}
++      style={{
++        alignSelf: 'center',
++        marginInlineStart: 8,
++        maxWidth: 360,
++        overflow: 'hidden',
++        textOverflow: 'ellipsis',
++        whiteSpace: 'nowrap',
++        padding: '0 8px',
++        borderRadius: 6,
++        border: 'none',
++        cursor: 'text',
++        font: 'inherit',
++        fontSize: 13,
++        lineHeight: '20px',
++        color: 'inherit',
++        background: text ? 'rgba(127,127,127,.14)' : 'transparent',
++        opacity: text ? 0.7 : 0.45,
++      }}
++    >
++      {text || note.addLabel}
++    </button>
++  );
++}
 diff --git a/ts/liao/LiaoMessageMedia.dom.tsx b/ts/liao/LiaoMessageMedia.dom.tsx
 new file mode 100644
 index 0000000..579cdf3
@@ -2027,10 +2243,10 @@ index 0000000..54810e8
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..1c07849
+index 0000000..c2bc30a
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,489 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -2045,6 +2261,7 @@ index 0000000..1c07849
 +  LiaoBridgeApi,
 +  LiaoBridgeState,
 +  LiaoComposerAccess,
++  LiaoContactNote,
 +  LiaoEnhancement,
 +  LiaoEnhancements,
 +  LiaoHintLine,
@@ -2416,6 +2633,30 @@ index 0000000..1c07849
 +  }
 +});
 +
++// The customer note for one chat (Liao sends it when that chat opens or the
++// note changes). Shown only while that chat is the open one.
++let contactNote: LiaoContactNote | undefined;
++const contactNoteListeners = new Set<() => void>();
++
++ipcRenderer.on('liao-bridge:contact-note', (_event, data: unknown) => {
++  const d = (data ?? {}) as Record<string, unknown>;
++  const text = (value: unknown, max: number) =>
++    typeof value === 'string' ? value.slice(0, max) : '';
++  contactNote =
++    typeof d.conversationId === 'string' && d.conversationId
++      ? {
++          conversationId: d.conversationId,
++          text: text(d.text, 500),
++          addLabel: text(d.addLabel, 40) || '+',
++          tip: text(d.tip, 200),
++          editLabel: text(d.editLabel, 40),
++        }
++      : undefined;
++  for (const listener of contactNoteListeners) {
++    listener();
++  }
++});
++
 +const api: LiaoBridgeApi = {
 +  getState: () => state,
 +  subscribe: listener => {
@@ -2463,6 +2704,25 @@ index 0000000..1c07849
 +    return () => {
 +      enhancementListeners.delete(listener);
 +    };
++  },
++  getContactNote: () => contactNote,
++  subscribeContactNote: listener => {
++    contactNoteListeners.add(listener);
++    return () => {
++      contactNoteListeners.delete(listener);
++    };
++  },
++  saveContactNote: (conversationId: string, text: string) => {
++    if (contactNote && contactNote.conversationId === conversationId) {
++      contactNote = { ...contactNote, text: text.slice(0, 500) };
++      for (const listener of contactNoteListeners) {
++        listener();
++      }
++    }
++    ipcRenderer.send('liao-bridge:contact-note-edit', {
++      conversationId,
++      text: text.slice(0, 500),
++    });
 +  },
 +  setComposerAccess: access => {
 +    composer = access;
@@ -4562,10 +4822,10 @@ index 0000000..2453c8f
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..b43e371
+index 0000000..d228bf1
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,372 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4654,6 +4914,19 @@ index 0000000..b43e371
 +  // The message box of the open chat, registered by the composer, so Liao's
 +  // sidebar can read it and put a suggested reply into it (never sends).
 +  setComposerAccess: (access: LiaoComposerAccess | undefined) => void;
++  // The customer note Liao keeps for the open chat (shown next to the name in
++  // the header). Saving sends the new text back to Liao; empty = delete.
++  getContactNote: () => LiaoContactNote | undefined;
++  subscribeContactNote: (listener: () => void) => () => void;
++  saveContactNote: (conversationId: string, text: string) => void;
++}>;
++
++export type LiaoContactNote = Readonly<{
++  conversationId: string;
++  text: string;
++  addLabel: string;
++  tip: string;
++  editLabel: string;
 +}>;
 +
 +export type LiaoPanels = Readonly<{

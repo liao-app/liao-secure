@@ -32,6 +32,8 @@ One JSON object per line, UTF-8. Requests carry an `id`; the reply carries the s
 | Secure → Liao | `notify` | `chatKey` (same hash as `conversationKey`), `title` (chat name), `body` (start of the message, up to 500 characters), `isGroup` | none |
 | Liao → Secure | `settings` | `settings` | none |
 | Liao → Secure | `openChat` | `chatKey` (from an earlier `notify`) | none |
+| Liao → Secure | `contactNote` | `chatKey` (a chat hash Liao already got from `readChat` / `chatChanged` / `listChats`), `text` (the customer note the user keeps for that chat in Liao, on this computer only; empty = none yet, at most 500 characters), `addLabel`, `tip`, `editLabel` (interface words in the user's Liao language). Liao Secure shows it next to the chat's name in the header while that chat is open; a faint `addLabel` when empty | none |
+| Secure → Liao | `contactNoteEdited` | `chatKey`, `text` (the new note; empty = delete). The user clicked the note in the header, edited it and pressed Enter or clicked away. Liao stores it in the same place as the note on its "这个人" page | none |
 | Secure → Liao | `chatChanged` | `chatKey` of the chat now open (sent when the open chat changes or gets a new message, at most every 400 ms) | none |
 | Liao → Secure | `request` | `rid` (Liao's own id), `op`, and the op's arguments (below) | Secure sends back `{ type: "result", rid, payload }` within 5 seconds, or nothing |
 | Secure → Liao | `result` | `rid`, `payload` | none |
