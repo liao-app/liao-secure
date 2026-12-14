@@ -2243,10 +2243,10 @@ index 0000000..54810e8
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..c2bc30a
+index 0000000..214a9b6
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,511 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -2589,6 +2589,7 @@ index 0000000..c2bc30a
 +// Liao's lines above the input box (same ones WhatsApp gets). Empty = none.
 +let hintLines: ReadonlyArray<LiaoHintLine> = [];
 +let hintDictate = false;
++let hintLivePreview = false;
 +const hintListeners = new Set<() => void>();
 +
 +// The pieces Liao draws around WhatsApp's box, by name; null = hidden.
@@ -2619,15 +2620,35 @@ index 0000000..c2bc30a
 +      }
 +      const tone = (item as { tone?: unknown }).tone;
 +      const action = (item as { action?: unknown }).action;
++      const title = (item as { title?: unknown }).title;
 +      next.push({
 +        text: text.slice(0, 300),
 +        tone: typeof tone === 'string' ? tone : 'secondary',
 +        ...(typeof action === 'string' && action ? { action } : {}),
++        ...(tone === 'switch'
++          ? {
++              on: (item as { on?: unknown }).on === true,
++              ...(typeof title === 'string'
++                ? { title: title.slice(0, 160) }
++                : {}),
++            }
++          : {}),
 +      });
 +    }
 +  }
 +  hintLines = next;
 +  hintDictate = (data as { dictate?: unknown } | undefined)?.dictate === true;
++  // 边打边译: Liao says so only when it is on and input translation is on.
++  // Not for chats that need no translating (same language, language unknown).
++  const gate = (data as { gate?: unknown } | undefined)?.gate as
++    | { target?: unknown; same?: unknown; unknown?: unknown }
++    | undefined;
++  hintLivePreview =
++    (data as { livePreview?: unknown } | undefined)?.livePreview === true &&
++    typeof gate?.target === 'string' &&
++    gate.target !== '' &&
++    gate.same !== true &&
++    gate.unknown !== true;
 +  for (const listener of hintListeners) {
 +    listener();
 +  }
@@ -2688,6 +2709,7 @@ index 0000000..c2bc30a
 +    ipcRenderer.send('liao-bridge:hint-action', action);
 +  },
 +  getDictate: () => hintDictate,
++  getLivePreview: () => hintLivePreview,
 +  getPanels: () => panels,
 +  subscribePanels: listener => {
 +    panelListeners.add(listener);
@@ -4252,10 +4274,10 @@ index 0000000..9b47e93
 +}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..2453c8f
+index 0000000..62b5958
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,961 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4272,11 +4294,15 @@ index 0000000..2453c8f
 +//
 +// When Liao is not connected, or the composer translation is switched off in
 +// Liao, Enter behaves exactly as in Signal.
++//
++// 边打边译 (translate as you type, Liao's switch, off by default): a pause of
++// 0.8 s in typing translates the box once and shows it above the box with a
++// Copy button. Enter on the same text uses it instead of translating again.
 +
 +import { useSyncExternalStore } from 'react';
 +import type { JSX } from 'react';
 +
-+import type { LiaoHintLine } from './types.std.ts';
++import type { LiaoHintLine, LiaoTranslateResult } from './types.std.ts';
 +import {
 +  liaoErrorText,
 +  liaoLanguageName,
@@ -4365,6 +4391,245 @@ index 0000000..2453c8f
 +  return a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
 +}
 +
++// ---- 边打边译 (translate as you type) --------------------------------------
++// Asked only when: Liao's switch is on, input translation is on, the chat
++// needs translating, the input method is not composing, at least 2 letters
++// apart from spaces and punctuation, at most 600 characters, and the text is
++// not the same as last time apart from spaces and punctuation (each one is
++// charged by Liao like an Enter translation).
++
++type Preview = Readonly<{
++  conversationId: string | undefined;
++  source: string;
++  key: string;
++  result: LiaoTranslateResult;
++}>;
++
++type PreviewView = Readonly<{
++  conversationId: string | undefined;
++  translated: string;
++  stale: boolean;
++  copied: boolean;
++}>;
++
++const PREVIEW_QUIET_MS = 800;
++const PREVIEW_MAX_LENGTH = 600;
++const COPIED_MS = 1600;
++
++let composerAccess:
++  | { conversationId: string | undefined; getText: () => string }
++  | undefined;
++let preview: Preview | undefined;
++let previewView: PreviewView | undefined;
++let previewTimer: ReturnType<typeof setTimeout> | undefined;
++let previewAsking: string | undefined;
++let previewRevision = 0;
++let draftKey = '';
++let imeComposing = false;
++let copiedUntil = 0;
++const previewListeners = new Set<() => void>();
++
++function previewKey(text: string): string {
++  return text.normalize('NFKC').replace(/[\s\p{P}\p{S}\p{Cc}\p{Cf}]/gu, '');
++}
++
++function livePreviewWanted(): boolean {
++  return composerEnabled() && window.LiaoBridge?.getLivePreview() === true;
++}
++
++function refreshPreviewView(): void {
++  previewView =
++    preview && livePreviewWanted() && preview.result.translated
++      ? {
++          conversationId: preview.conversationId,
++          translated: preview.result.translated,
++          stale: draftKey !== preview.key,
++          copied: Date.now() < copiedUntil,
++        }
++      : undefined;
++  for (const listener of previewListeners) {
++    listener();
++  }
++}
++
++function clearPreview(): void {
++  preview = undefined;
++  previewAsking = undefined;
++  previewRevision += 1;
++  copiedUntil = 0;
++  if (previewTimer) {
++    clearTimeout(previewTimer);
++    previewTimer = undefined;
++  }
++  refreshPreviewView();
++}
++
++function askPreview(): void {
++  previewTimer = undefined;
++  const access = composerAccess;
++  const bridge = window.LiaoBridge;
++  if (!access || !bridge || imeComposing || !livePreviewWanted()) {
++    return;
++  }
++  const text = access.getText();
++  const key = previewKey(text);
++  if (text.length > PREVIEW_MAX_LENGTH || [...key].length < 2) {
++    return;
++  }
++  if (
++    preview &&
++    preview.conversationId === access.conversationId &&
++    preview.key === key
++  ) {
++    return;
++  }
++  const asking = `${access.conversationId ?? ''}\u0000${key}`;
++  if (previewAsking === asking) {
++    return;
++  }
++  previewAsking = asking;
++  previewRevision += 1;
++  const revision = previewRevision;
++  const { conversationId } = access;
++  bridge.translate({ text, direction: 'outgoing', conversationId }).then(
++    result => {
++      if (revision !== previewRevision) {
++        return;
++      }
++      previewAsking = undefined;
++      if (
++        !result.ok ||
++        !result.translated?.trim() ||
++        composerAccess?.conversationId !== conversationId ||
++        !livePreviewWanted()
++      ) {
++        return;
++      }
++      preview = { conversationId, source: text, key, result };
++      copiedUntil = 0;
++      refreshPreviewView();
++    },
++    () => {
++      if (revision === previewRevision) {
++        previewAsking = undefined;
++      }
++    }
++  );
++}
++
++function schedulePreview(): void {
++  if (previewTimer) {
++    clearTimeout(previewTimer);
++    previewTimer = undefined;
++  }
++  if (!composerAccess || imeComposing || !livePreviewWanted()) {
++    return;
++  }
++  previewTimer = setTimeout(askPreview, PREVIEW_QUIET_MS);
++}
++
++function onComposerInput(event: Event): void {
++  const access = composerAccess;
++  const target = event.target as Element | null;
++  if (!access || !target?.closest?.('.ql-editor')) {
++    return;
++  }
++  const text = access.getText();
++  draftKey = previewKey(text);
++  if (!text.trim()) {
++    // Box emptied (sent, or deleted): nothing to show.
++    clearPreview();
++    return;
++  }
++  if (preview) {
++    refreshPreviewView();
++  }
++  schedulePreview();
++}
++
++if (typeof document !== 'undefined') {
++  document.addEventListener('input', onComposerInput, true);
++  document.addEventListener(
++    'compositionstart',
++    () => {
++      imeComposing = true;
++      if (previewTimer) {
++        clearTimeout(previewTimer);
++        previewTimer = undefined;
++      }
++    },
++    true
++  );
++  document.addEventListener(
++    'compositionend',
++    event => {
++      imeComposing = false;
++      onComposerInput(event);
++    },
++    true
++  );
++}
++
++// Enter: the preview of exactly this text in this chat (apart from spaces)
++// is used as the translation. Taken once; any other Enter drops it.
++function takePreview(
++  conversationId: string | undefined,
++  text: string
++): LiaoTranslateResult | undefined {
++  const hit =
++    preview &&
++    livePreviewWanted() &&
++    preview.conversationId === conversationId &&
++    sameDraft(preview.source, text)
++      ? preview.result
++      : undefined;
++  clearPreview();
++  return hit;
++}
++
++async function copyText(text: string): Promise<boolean> {
++  try {
++    await navigator.clipboard.writeText(text);
++    return true;
++  } catch {
++    const area = document.createElement('textarea');
++    area.value = text;
++    area.style.position = 'fixed';
++    area.style.opacity = '0';
++    document.body.appendChild(area);
++    area.select();
++    try {
++      return document.execCommand('copy');
++    } catch {
++      return false;
++    } finally {
++      area.remove();
++    }
++  }
++}
++
++function copyPreview(): void {
++  const view = previewView;
++  if (!view || view.stale) {
++    return;
++  }
++  void copyText(view.translated).then(ok => {
++    if (!ok) {
++      return;
++    }
++    copiedUntil = Date.now() + COPIED_MS;
++    refreshPreviewView();
++    setTimeout(refreshPreviewView, COPIED_MS + 50);
++  });
++}
++
++function subscribePreview(listener: () => void): () => void {
++  previewListeners.add(listener);
++  return () => {
++    previewListeners.delete(listener);
++  };
++}
++
 +// The main message box (one per window) tells the Liao link where it is, so
 +// Liao's sidebar can read it and fill in a reply it suggested. Nothing is
 +// ever sent from here: the user presses Enter.
@@ -4377,6 +4642,12 @@ index 0000000..2453c8f
 +  if (!bridge) {
 +    return () => undefined;
 +  }
++  if (composerAccess?.conversationId !== conversationId) {
++    clearPreview();
++  }
++  const own = { conversationId, getText };
++  composerAccess = own;
++  draftKey = previewKey(getText());
 +  const access = {
 +    conversationId,
 +    getText,
@@ -4391,6 +4662,10 @@ index 0000000..2453c8f
 +  // was lost, and "/" showed nothing).
 +  bridge.runPanelAction({ panel: 'phrases', action: 'sync' });
 +  return () => {
++    if (composerAccess === own) {
++      composerAccess = undefined;
++      clearPreview();
++    }
 +    if (window.LiaoBridge === bridge) {
 +      bridge.setComposerAccess(undefined);
 +    }
@@ -4482,12 +4757,18 @@ index 0000000..2453c8f
 +
 +  busy.add(quill);
 +  setHint({ kind: 'pending', conversationId });
-+  window.LiaoBridge.translate({
-+    text,
-+    direction: 'outgoing',
-+    conversationId,
-+    conversationTitle,
-+  }).then(
++  // 边打边译: the box still holds the text shown above it: use that
++  // translation (Liao charged for it already), do not translate again.
++  const previewed = takePreview(conversationId, text);
++  const translation = previewed
++    ? Promise.resolve(previewed)
++    : window.LiaoBridge.translate({
++        text,
++        direction: 'outgoing',
++        conversationId,
++        conversationTitle,
++      });
++  translation.then(
 +    result => {
 +      busy.delete(quill);
 +      if (result.ok && result.translated && result.translated.trim()) {
@@ -4587,8 +4868,21 @@ index 0000000..2453c8f
 +}>): JSX.Element | null {
 +  const current = useSyncExternalStore(subscribe, () => hint);
 +  const liaoLines = useSyncExternalStore(subscribeHintLines, getHintLines);
++  const shownPreview = useSyncExternalStore(
++    subscribePreview,
++    () => previewView
++  );
 +  if (!current || current.conversationId !== conversationId) {
-+    return <LiaoHintLines lines={liaoLines} />;
++    const lines = <LiaoHintLines lines={liaoLines} />;
++    if (!shownPreview || shownPreview.conversationId !== conversationId) {
++      return lines;
++    }
++    return (
++      <>
++        <LiaoPreviewRow view={shownPreview} locale={locale} />
++        {lines}
++      </>
++    );
 +  }
 +
 +  let text: string;
@@ -4746,6 +5040,118 @@ index 0000000..2453c8f
 +  flexShrink: 0,
 +} as const;
 +
++// 边打边译: the translation of what is in the box, at most two lines (all of
++// it on hover), with Copy. Grey and without Copy while the text has changed.
++function LiaoPreviewRow({
++  view,
++  locale,
++}: Readonly<{ view: PreviewView; locale: string | undefined }>): JSX.Element {
++  return (
++    <div
++      className="LiaoComposerPreview"
++      data-liao-hint="preview"
++      style={{
++        display: 'flex',
++        alignItems: 'flex-start',
++        gap: '10px',
++        padding: '4px 12px 0',
++        fontSize: '13px',
++        opacity: view.stale ? 0.5 : 1,
++      }}
++    >
++      <div
++        dir="auto"
++        title={view.translated}
++        style={{
++          flex: '1 1 auto',
++          minWidth: 0,
++          lineHeight: 1.4,
++          display: '-webkit-box',
++          WebkitBoxOrient: 'vertical',
++          WebkitLineClamp: 2,
++          overflow: 'hidden',
++          overflowWrap: 'anywhere',
++          userSelect: 'text',
++        }}
++      >
++        {view.translated}
++      </div>
++      {!view.stale && (
++        <button
++          type="button"
++          className="LiaoComposerPreviewCopy"
++          title={liaoText(locale, '复制译文', 'Copy translation')}
++          aria-label={liaoText(locale, '复制译文', 'Copy translation')}
++          style={{
++            ...LIAO_LINK_STYLE,
++            fontSize: '12px',
++            color: view.copied ? 'inherit' : LIAO_LINK_STYLE.color,
++          }}
++          onMouseDown={event => event.preventDefault()}
++          onClick={copyPreview}
++        >
++          {view.copied
++            ? liaoText(locale, '已复制', 'Copied')
++            : liaoText(locale, '复制', 'Copy')}
++        </button>
++      )}
++    </div>
++  );
++}
++
++// 边打边译 switch, the same one as in Liao's settings: one click turns it on
++// or off in Liao, at once.
++function LiaoLiveSwitch({
++  line,
++}: Readonly<{ line: LiaoHintLine }>): JSX.Element {
++  const on = line.on === true;
++  return (
++    <button
++      type="button"
++      role="switch"
++      aria-checked={on}
++      className="LiaoComposerLiveSwitch"
++      title={line.title ?? line.text}
++      style={{
++        ...LIAO_LINK_STYLE,
++        display: 'inline-flex',
++        alignItems: 'center',
++        gap: '5px',
++        color: on ? LIAO_LINK_STYLE.color : 'inherit',
++      }}
++      onMouseDown={event => event.preventDefault()}
++      onClick={() => {
++        if (line.action) {
++          window.LiaoBridge?.runHintAction(line.action);
++        }
++      }}
++    >
++      {line.text}
++      <span
++        style={{
++          position: 'relative',
++          width: '22px',
++          height: '12px',
++          borderRadius: '6px',
++          background: on ? LIAO_LINK_STYLE.color : 'rgba(127,127,127,0.45)',
++        }}
++      >
++        <span
++          style={{
++            position: 'absolute',
++            top: '2px',
++            left: on ? '12px' : '2px',
++            width: '8px',
++            height: '8px',
++            borderRadius: '4px',
++            background: '#fff',
++          }}
++        />
++      </span>
++    </button>
++  );
++}
++
 +function LiaoChangeLanguageLink({
 +  locale,
 +}: Readonly<{ locale: string | undefined }>): JSX.Element {
@@ -4767,7 +5173,9 @@ index 0000000..2453c8f
 +function LiaoHintLines({
 +  lines,
 +}: Readonly<{ lines: ReadonlyArray<LiaoHintLine> }>): JSX.Element | null {
-+  if (lines.length === 0) {
++  const switchLine = lines.find(line => line.tone === 'switch');
++  const others = switchLine ? lines.filter(line => line !== switchLine) : lines;
++  if (others.length === 0) {
 +    return null;
 +  }
 +  return (
@@ -4776,56 +5184,67 @@ index 0000000..2453c8f
 +      data-liao-hint="liao"
 +      style={{
 +        display: 'flex',
-+        flexDirection: 'column',
-+        gap: '2px',
++        alignItems: 'flex-start',
++        gap: '10px',
 +        padding: '4px 12px',
 +        fontSize: '12px',
 +      }}
 +    >
-+      {lines.map((line, index) => {
-+        // An action-tone line with no action is "对方…… · 帮我回" (same as
-+        // on WhatsApp): clicking asks Liao's sidebar for replies.
-+        const action =
-+          line.action ?? (line.tone === 'action' ? 'liao-reply' : undefined);
-+        return action ? (
-+          <button
-+            // eslint-disable-next-line react/no-array-index-key
-+            key={index}
-+            type="button"
-+            dir="auto"
-+            className="LiaoComposerHintAction"
-+            style={LIAO_LINK_STYLE}
-+            onClick={() => window.LiaoBridge?.runHintAction(action)}
-+          >
-+            {line.text}
-+          </button>
-+        ) : (
-+          <div
-+            // eslint-disable-next-line react/no-array-index-key
-+            key={index}
-+            dir="auto"
-+            style={{
-+              opacity: line.tone === 'primary' ? 0.85 : 0.7,
-+              color: line.tone === 'caution' ? '#d9822b' : undefined,
-+              whiteSpace: 'nowrap',
-+              overflow: 'hidden',
-+              textOverflow: 'ellipsis',
-+            }}
-+            title={line.text}
-+          >
-+            {line.text}
-+          </div>
-+        );
-+      })}
++      <div
++        style={{
++          display: 'flex',
++          flexDirection: 'column',
++          gap: '2px',
++          flex: '1 1 auto',
++          minWidth: 0,
++        }}
++      >
++        {others.map((line, index) => {
++          // An action-tone line with no action is "对方…… · 帮我回" (same as
++          // on WhatsApp): clicking asks Liao's sidebar for replies.
++          const action =
++            line.action ?? (line.tone === 'action' ? 'liao-reply' : undefined);
++          return action ? (
++            <button
++              // eslint-disable-next-line react/no-array-index-key
++              key={index}
++              type="button"
++              dir="auto"
++              className="LiaoComposerHintAction"
++              style={LIAO_LINK_STYLE}
++              onClick={() => window.LiaoBridge?.runHintAction(action)}
++            >
++              {line.text}
++            </button>
++          ) : (
++            <div
++              // eslint-disable-next-line react/no-array-index-key
++              key={index}
++              dir="auto"
++              style={{
++                opacity: line.tone === 'primary' ? 0.85 : 0.7,
++                color: line.tone === 'caution' ? '#d9822b' : undefined,
++                whiteSpace: 'nowrap',
++                overflow: 'hidden',
++                textOverflow: 'ellipsis',
++              }}
++              title={line.text}
++            >
++              {line.text}
++            </div>
++          );
++        })}
++      </div>
++      {switchLine && <LiaoLiveSwitch line={switchLine} />}
 +    </div>
 +  );
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..d228bf1
+index 0000000..c0177ec
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,379 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4899,6 +5318,9 @@ index 0000000..d228bf1
 +  runHintAction: (action: string) => void;
 +  // Liao's small mic next to the box (Windows voice typing) is on.
 +  getDictate: () => boolean;
++  // 边打边译 (translate as you type) is on in Liao and this chat needs
++  // translating: a pause in typing shows the translation above the box.
++  getLivePreview: () => boolean;
 +  // The pieces Liao draws around WhatsApp's box ("/" phrases, ✨ ask AI,
 +  // reply suggestions, the read of the chat), same data, by name. Clicks go
 +  // back with runPanelAction; Liao does the work and never sends.
@@ -4945,9 +5367,13 @@ index 0000000..d228bf1
 +
 +export type LiaoHintLine = Readonly<{
 +  text: string;
-+  // primary | secondary | caution | action
++  // primary | secondary | caution | action | switch
 +  tone: string;
 +  action?: string;
++  // switch only: is it on
++  on?: boolean;
++  // switch only: what the switch does (tooltip)
++  title?: string;
 +}>;
 +
 +export type LiaoImageRequest = Readonly<{
