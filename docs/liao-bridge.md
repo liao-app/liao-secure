@@ -50,7 +50,7 @@ Liao's sidebar (reply suggestions, phrases, "this person") reads the open chat a
 
 | `op` | Arguments | `payload` |
 |---|---|---|
-| `readChat` | none | `{ ok, conversation (chat hash), selected, direct, title, messages: [{ ref, direction: "inbound" or "outbound", observedAt, sentAt?, text, translation? }] }` (`translation` = the translation Liao Secure showed under that message, so Liao can export it): the last 30 text messages of the open chat, up to 4000 characters each and 60000 in all. With no chat open, `messages` is empty and `conversation` is `""` |
+| `readChat` | none | `{ ok, conversation (chat hash), selected, direct, title, messages: [{ ref, direction: "inbound" or "outbound", observedAt, sentAt?, text, translation? }] }` (`translation` = the translation Liao Secure showed under that message, so Liao can export it): the last 30 text messages of the open chat, up to 4000 characters each and 60000 in all. With no chat open, `messages` is empty and `conversation` is `""`. Also `isMe`, and `phonePrefix` (the first 3 digits of the other side's number, only in one-to-one chats where Signal knows the number; Liao uses it to guess the country and local time, the full number never leaves Liao Secure) |
 | `readComposer` | none | `{ present, editable, text }` |
 | `writeComposer` | `conversation` (chat hash), `text` | `{ placed: true }`, or `{ placed: false, reason: "not_open" }` if that chat is not the one open. The placed text counts as ready: the next Enter sends it as it is, without translating it again |
 | `releaseComposer` | `conversation` | `{ released }`: the placed text is no longer "ready", so the next Enter translates first |

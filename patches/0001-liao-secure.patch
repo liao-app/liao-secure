@@ -2243,10 +2243,10 @@ index 0000000..54810e8
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..214a9b6
+index 0000000..0fd00ae
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,511 @@
+@@ -0,0 +1,529 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -2381,7 +2381,25 @@ index 0000000..214a9b6
 +    direct: conversation?.type !== 'group',
 +    title: typeof conversation?.title === 'string' ? conversation.title : '',
 +    isMe: conversation?.isMe === true,
++    ...phonePrefix(conversation),
 +  };
++}
++
++// 2026-12-15: the country of the other side from their number, the same way
++// Liao reads it on WhatsApp and Telegram. Only when Signal itself knows the
++// number (they share it or it is in the contacts), only for one-to-one chats,
++// and only the first 3 digits: the number never leaves this program.
++function phonePrefix(conversation: any): Record<string, string> {
++  if (
++    !conversation ||
++    conversation.type === 'group' ||
++    conversation.isMe === true ||
++    typeof conversation.e164 !== 'string'
++  ) {
++    return {};
++  }
++  const digits = conversation.e164.replace(/\D/g, '');
++  return digits.length >= 6 ? { phonePrefix: digits.slice(0, 3) } : {};
 +}
 +
 +function readComposer(): Record<string, unknown> {
