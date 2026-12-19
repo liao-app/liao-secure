@@ -4471,10 +4471,9 @@ index 0000000..9b47e93
 +}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..b3874fe
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,982 @@
+@@ -0,0 +1,983 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4504,6 +4503,7 @@ index 0000000..b3874fe
 +  liaoErrorText,
 +  liaoLanguageName,
 +  liaoText,
++  nearlySameLiaoText,
 +  rememberSentOriginal,
 +} from './types.std.ts';
 +
@@ -4972,7 +4972,7 @@ index 0000000..b3874fe
 +        result.ok &&
 +        (result.sameLanguage === true ||
 +          (result.translated !== undefined &&
-+            sameDraft(result.translated, text)))
++            nearlySameLiaoText(result.translated, text)))
 +      ) {
 +        // 2026-12-19 (a paying customer pasted English replies into an
 +        // English chat): already in the contact's language. Nothing to put
@@ -5529,10 +5529,9 @@ index 0000000..b9dfdac
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..78eb506
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,449 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -5892,6 +5891,44 @@ index 0000000..78eb506
 +  return a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
 +}
 +
++/**
++ * The same text, or the same words apart from case, punctuation and a word
++ * or two: what a model gives back when asked to "translate" text that is
++ * already in that language (it tends to polish it, e.g. "Sounds good, see
++ * you!" -> "That sounds good, see you!"). Two languages almost never share
++ * 70% of their words, so a real translation is never taken for this.
++ */
++export function nearlySameLiaoText(a: string, b: string): boolean {
++  if (sameLiaoText(a, b)) {
++    return true;
++  }
++  const words = (s: string): Array<string> =>
++    s
++      .normalize('NFKC')
++      .toLowerCase()
++      .match(/[\p{L}\p{N}]+/gu) ?? [];
++  const wa = words(a);
++  const wb = words(b);
++  if (wa.length === 0 || wb.length === 0) {
++    return false;
++  }
++  if (wa.join(' ') === wb.join(' ')) {
++    return true;
++  }
++  if (wa.length < 3 || wb.length < 3) {
++    return false;
++  }
++  const sa = new Set(wa);
++  const sb = new Set(wb);
++  let shared = 0;
++  for (const w of sa) {
++    if (sb.has(w)) {
++      shared += 1;
++    }
++  }
++  return shared / (sa.size + sb.size - shared) >= 0.7;
++}
++
 +function sentKey(conversationId: string | undefined, text: string): string {
 +  return `${conversationId ?? ''}|${text.replace(/\s+/g, ' ').trim()}`;
 +}
@@ -5909,7 +5946,10 @@ index 0000000..78eb506
 +  // them): the box already held the contact's language and went out as it
 +  // was. "What was typed" is then the message itself, which shows nothing:
 +  // keep nothing, so the message is put into our language like any other.
-+  if (sameLiaoText(sent, original)) {
++  // Same 12-19 case when the model only polished the English ("Sounds good,
++  // see you!" went out as "That sounds good, see you!"): what was typed is
++  // then English under English, not our language. Keep nothing either.
++  if (nearlySameLiaoText(sent, original)) {
 +    if (sentOriginals.delete(key)) {
 +      saveSentOriginals();
 +    }
@@ -5933,7 +5973,9 @@ index 0000000..78eb506
 +  const typed = sentOriginals.get(sentKey(conversationId, text));
 +  // Kept by an older version for a message sent as typed: as if not kept,
 +  // so it is translated now (his earlier messages get their line too).
-+  return typed !== undefined && !sameLiaoText(typed, text) ? typed : undefined;
++  return typed !== undefined && !nearlySameLiaoText(typed, text)
++    ? typed
++    : undefined;
 +}
 +
 +export function shownTranslation(messageId: string): string | undefined {
@@ -6005,16 +6047,16 @@ index ff12b28..4715424 100644
        case NotificationType.Reaction: {
 diff --git a/ts/test-node/liao/liaoNotes_test.std.ts b/ts/test-node/liao/liaoNotes_test.std.ts
 new file mode 100644
-index 0000000..928a166
 --- /dev/null
 +++ b/ts/test-node/liao/liaoNotes_test.std.ts
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,134 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
 +import { assert } from 'chai';
 +
 +import {
++  nearlySameLiaoText,
 +  rememberSentOriginal,
 +  sameLiaoText,
 +  sentOriginal,
@@ -6057,6 +6099,47 @@ index 0000000..928a166
 +    it('is per chat', () => {
 +      rememberSentOriginal('c3', 'See you', '回头见');
 +      assert.isUndefined(sentOriginal('c4', 'See you'));
++    });
++
++    it('keeps nothing when the model only polished the English', () => {
++      rememberSentOriginal(
++        'c5',
++        'That sounds good, see you!',
++        'Sounds good, see you!'
++      );
++      assert.isUndefined(sentOriginal('c5', 'That sounds good, see you!'));
++    });
++
++    it('still keeps real translations next to it', () => {
++      rememberSentOriginal('c6', 'Sounds good, see you!', '回头见');
++      rememberSentOriginal('c6', 'That sounds good, see you!', '好的');
++      assert.strictEqual(sentOriginal('c6', 'Sounds good, see you!'), '回头见');
++    });
++
++    it('tells polishing from translating', () => {
++      assert.isTrue(
++        nearlySameLiaoText(
++          'Sounds good, see you!',
++          'That sounds good, see you!'
++        )
++      );
++      assert.isTrue(nearlySameLiaoText('ok!!', 'OK'));
++      assert.isFalse(nearlySameLiaoText('Hola Juan', 'Hi Juan'));
++      assert.isFalse(
++        nearlySameLiaoText(
++          '¿Cuánto tarda el envío?',
++          'How long does shipping take?'
++        )
++      );
++      assert.isFalse(
++        nearlySameLiaoText(
++          '我开了十年校车',
++          'I have driven a school bus for ten years'
++        )
++      );
++      assert.isFalse(
++        nearlySameLiaoText('Eu tenho um carro novo', 'Yo tengo un coche nuevo')
++      );
 +    });
 +
 +    it('compares like the eye does', () => {
