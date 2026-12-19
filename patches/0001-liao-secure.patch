@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..41e4788
+index 0000000..99ae06a
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,913 @@
+@@ -0,0 +1,1097 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -31,8 +31,10 @@ index 0000000..41e4788
 +import type {
 +  LiaoBridgeSettings,
 +  LiaoBridgeState,
++  LiaoFeedbackRequest,
 +  LiaoNotifyRequest,
 +  LiaoPeerLanguageRequest,
++  LiaoRetranslateRequest,
 +  LiaoTranslateRequest,
 +  LiaoTranslateResult,
 +} from '../ts/liao/types.std.ts';
@@ -363,7 +365,12 @@ index 0000000..41e4788
 +// Encrypted with the Windows user's key (DPAPI through safeStorage), like the
 +// Signal database key. Without safeStorage the cache stays in memory only.
 +
-+const cache = new Map<string, { t: string; s?: string }>();
++// pn / pt: the "translated by X" line under it and its tooltip (2026-12-19),
++// only when Liao says another provider did it.
++const cache = new Map<
++  string,
++  { t: string; s?: string; pn?: string; pt?: string }
++>();
 +let cacheLoaded = false;
 +let cacheSaveTimer: NodeJS.Timeout | undefined;
 +
@@ -461,7 +468,13 @@ index 0000000..41e4788
 +    // refresh order for the size limit
 +    cache.delete(key);
 +    cache.set(key, hit);
-+    return { ok: true, translated: hit.t, sourceLanguage: hit.s, cached: true };
++    return {
++      ok: true,
++      translated: hit.t,
++      sourceLanguage: hit.s,
++      cached: true,
++      ...(hit.pn ? { providerNote: hit.pn, providerTip: hit.pt } : {}),
++    };
 +  }
 +
 +  await acquireSlot();
@@ -487,17 +500,15 @@ index 0000000..41e4788
 +            ? reply.targetLanguage
 +            : undefined,
 +        check: readCheck(reply.check),
++        ...readExtras(reply),
 +      };
 +      if (key) {
-+        cache.set(key, { t: reply.translated, s: result.sourceLanguage });
-+        while (cache.size > CACHE_LIMIT) {
-+          const oldest = cache.keys().next().value;
-+          if (oldest === undefined) {
-+            break;
-+          }
-+          cache.delete(oldest);
-+        }
-+        saveCacheSoon();
++        putCache(key, {
++          t: reply.translated,
++          s: result.sourceLanguage,
++          pn: result.providerNote,
++          pt: result.providerTip,
++        });
 +      }
 +      return result;
 +    }
@@ -508,6 +519,162 @@ index 0000000..41e4788
 +  } finally {
 +    releaseSlot();
 +  }
++}
++
++function putCache(
++  key: string,
++  value: { t: string; s?: string; pn?: string; pt?: string }
++): void {
++  cache.delete(key);
++  cache.set(key, value);
++  while (cache.size > CACHE_LIMIT) {
++    const oldest = cache.keys().next().value;
++    if (oldest === undefined) {
++      break;
++    }
++    cache.delete(oldest);
++  }
++  saveCacheSoon();
++}
++
++// 2026-12-19: what Liao adds to a translation. sameLanguage: the box was
++// already in the contact's language (any language), send it as it is.
++// ownSource false: the box was not in our language either (a third one), so
++// it is not kept as "what was typed". providerNote / providerTip: "translated
++// by X" under it, as on WhatsApp in Liao.
++function readExtras(reply: Record<string, unknown>): {
++  sameLanguage?: boolean;
++  ownSource?: boolean;
++  providerNote?: string;
++  providerTip?: string;
++} {
++  const note =
++    typeof reply.providerNote === 'string' && reply.providerNote.trim()
++      ? reply.providerNote.slice(0, 120)
++      : undefined;
++  return {
++    ...(reply.sameLanguage === true ? { sameLanguage: true } : {}),
++    ...(reply.ownSource === false ? { ownSource: false } : {}),
++    ...(note
++      ? {
++          providerNote: note,
++          providerTip:
++            typeof reply.providerTip === 'string'
++              ? reply.providerTip.slice(0, 300)
++              : undefined,
++        }
++      : {}),
++  };
++}
++
++function messageKey(messageId: string): string {
++  return createHash('sha256')
++    .update(`liao-secure-message:${messageId}`)
++    .digest('hex')
++    .slice(0, 32);
++}
++
++// 2026-12-19 (operator: WhatsApp's translation line has 解释 / ↻ / 翻得不对,
++// "在sig上没有"): ↻ under a message. Liao translates it again with another
++// provider (charged like any translation) and the new one replaces the cached
++// line, so it is still there after a restart.
++export async function retranslate(
++  req: LiaoRetranslateRequest
++): Promise<LiaoTranslateResult> {
++  const text = String(req?.text ?? '');
++  const messageId = typeof req?.messageId === 'string' ? req.messageId : '';
++  if (state.status !== 'connected') {
++    return { ok: false, error: 'disconnected' };
++  }
++  if (
++    !text.trim() ||
++    text.length > 8000 ||
++    !messageId ||
++    messageId.length > 200
++  ) {
++    return { ok: false, error: 'invalid' };
++  }
++  await loadCache();
++  await acquireSlot();
++  try {
++    const reply = await request(
++      { type: 'retranslate', text, messageKey: messageKey(messageId) },
++      45000
++    );
++    if (reply.ok !== true || typeof reply.translated !== 'string') {
++      return {
++        ok: false,
++        error: typeof reply.error === 'string' ? reply.error : 'unavailable',
++      };
++    }
++    const result: LiaoTranslateResult = {
++      ok: true,
++      translated: reply.translated,
++      ...readExtras(reply),
++    };
++    const key = cacheKey({ text, direction: 'incoming', messageId });
++    if (key) {
++      const old = cache.get(key);
++      putCache(key, {
++        t: reply.translated,
++        s: old?.s,
++        pn: result.providerNote,
++        pt: result.providerTip,
++      });
++    }
++    return result;
++  } finally {
++    releaseSlot();
++  }
++}
++
++// 解释 under a message: Liao's sidebar explains it (nothing comes back here).
++export function explain(text: unknown): boolean {
++  if (
++    state.status !== 'connected' ||
++    typeof text !== 'string' ||
++    !text.trim() ||
++    text.length > 2000
++  ) {
++    return false;
++  }
++  return send({ type: 'explain', text });
++}
++
++// 翻得不对 under a message: the same feedback WhatsApp in Liao sends. Only
++// the kind, the languages and the provider, unless "附上这句" was ticked.
++export async function translationFeedback(
++  req: LiaoFeedbackRequest
++): Promise<string> {
++  const kind = typeof req?.kind === 'string' ? req.kind : '';
++  const messageId = typeof req?.messageId === 'string' ? req.messageId : '';
++  if (
++    state.status !== 'connected' ||
++    !/^[a-z-]{1,20}$/.test(kind) ||
++    !messageId ||
++    messageId.length > 200
++  ) {
++    return 'failed';
++  }
++  const attach = req.attach === true;
++  const reply = await request(
++    {
++      type: 'translationFeedback',
++      kind,
++      attach,
++      messageKey: messageKey(messageId),
++      ...(attach
++        ? {
++            text: String(req.text ?? '').slice(0, 2000),
++            translated: String(req.translated ?? '').slice(0, 2000),
++          }
++        : {}),
++    },
++    30000
++  );
++  return reply.ok === true && typeof reply.outcome === 'string'
++    ? reply.outcome
++    : 'failed';
 +}
 +
 +function readCheck(
@@ -825,7 +992,9 @@ index 0000000..41e4788
 +    });
 +  });
 +  ipcMain.on('liao-bridge:contact-note-edit', (event, edit: unknown) => {
-+    const value = edit as { conversationId?: unknown; text?: unknown } | undefined;
++    const value = edit as
++      | { conversationId?: unknown; text?: unknown }
++      | undefined;
 +    if (
 +      event.sender !== rendererContents ||
 +      state.status !== 'connected' ||
@@ -870,7 +1039,9 @@ index 0000000..41e4788
 +      type: 'panelAction',
 +      panel: value.panel,
 +      action: value.action,
-+      ...(typeof value.text === 'string' ? { text: value.text.slice(0, 500) } : {}),
++      ...(typeof value.text === 'string'
++        ? { text: value.text.slice(0, 500) }
++        : {}),
 +      ...(Number.isSafeInteger(value.index) ? { index: value.index } : {}),
 +    });
 +  });
@@ -897,6 +1068,19 @@ index 0000000..41e4788
 +  );
 +  ipcMain.handle('liao-bridge:back-translate', (_event, translated: unknown) =>
 +    backTranslate(translated)
++  );
++  ipcMain.handle(
++    'liao-bridge:retranslate',
++    (_event, req: LiaoRetranslateRequest) => retranslate(req)
++  );
++  ipcMain.on('liao-bridge:explain', (event, text: unknown) => {
++    if (event.sender === rendererContents) {
++      explain(text);
++    }
++  });
++  ipcMain.handle(
++    'liao-bridge:translation-feedback',
++    (_event, req: LiaoFeedbackRequest) => translationFeedback(req)
 +  );
 +  ipcMain.handle('liao-bridge:see-image', (_event, req) =>
 +    // 4 MB picture, base64
@@ -2129,10 +2313,10 @@ index 0000000..579cdf3
 +}
 diff --git a/ts/liao/LiaoMessageTranslation.dom.tsx b/ts/liao/LiaoMessageTranslation.dom.tsx
 new file mode 100644
-index 0000000..54810e8
+index 0000000..a7d6bf7
 --- /dev/null
 +++ b/ts/liao/LiaoMessageTranslation.dom.tsx
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,576 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -2142,12 +2326,13 @@ index 0000000..54810e8
 +// by the main process.
 +
 +import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-+import type { JSX } from 'react';
++import type { JSX, MouseEvent as ReactMouseEvent } from 'react';
 +
 +import type { LiaoBridgeState, LiaoTranslateResult } from './types.std.ts';
 +import {
 +  liaoErrorText,
 +  liaoText,
++  nearlySameLiaoText,
 +  rememberShownTranslation,
 +  sentOriginal,
 +} from './types.std.ts';
@@ -2165,6 +2350,38 @@ index 0000000..54810e8
 +
 +function sameText(a: string, b: string): boolean {
 +  return a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
++}
++
++// 2026-12-19 (operator, pointing at WhatsApp in Liao: under a translation
++// there are 解释 / ↻ / 翻得不对 and "这条由 Gemini 翻译" — "在sig上没有"):
++// the same small actions under Signal's translation line, same words, order,
++// icon and tooltips. Hidden until the pointer is on the line (like WhatsApp);
++// 翻得不对 stays visible while it is open.
++type FeedbackState =
++  | Readonly<{ state: 'choosing'; attach: boolean }>
++  | Readonly<{ state: 'sending' }>
++  | Readonly<{ state: 'received' | 'limited' | 'failed' | 'duplicate' }>;
++
++// By message id, so a report already made is still shown after scrolling away.
++const feedbackByMessage = new Map<string, FeedbackState>();
++
++const FEEDBACK_KINDS: ReadonlyArray<readonly [string, string, string]> = [
++  ['wrong-language', '语言不对', 'Wrong language'],
++  ['wrong-meaning', '意思不对', 'Wrong meaning'],
++  ['untranslated', '没翻', 'Not translated'],
++  ['missing', '漏了', 'Something missing'],
++];
++
++function stopEvent(event: ReactMouseEvent): void {
++  event.preventDefault();
++  event.stopPropagation();
++}
++
++function isDarkTheme(): boolean {
++  return (
++    typeof document !== 'undefined' &&
++    document.body?.classList.contains('dark-theme') === true
++  );
 +}
 +
 +export type LiaoMessageTranslationProps = Readonly<{
@@ -2200,6 +2417,39 @@ index 0000000..54810e8
 +  const ref = useRef<HTMLDivElement>(null);
 +  const [visible, setVisible] = useState(false);
 +  const [result, setResult] = useState<LiaoTranslateResult | 'pending'>();
++  const [hover, setHover] = useState(false);
++  const [spinning, setSpinning] = useState(false);
++  const [flash, setFlash] = useState<'same' | 'failed'>();
++  const [feedback, setFeedbackState] = useState<FeedbackState | undefined>(() =>
++    feedbackByMessage.get(messageId)
++  );
++  const spinRef = useRef<HTMLSpanElement>(null);
++  const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
++    undefined
++  );
++
++  const setFeedback = (next: FeedbackState | undefined): void => {
++    if (next) {
++      feedbackByMessage.set(messageId, next);
++    } else {
++      feedbackByMessage.delete(messageId);
++    }
++    setFeedbackState(next);
++  };
++
++  useEffect(() => () => clearTimeout(feedbackTimer.current), []);
++
++  // ↻ turns while Liao translates it again (no stylesheet needed).
++  useEffect(() => {
++    if (!spinning || !spinRef.current?.animate) {
++      return undefined;
++    }
++    const animation = spinRef.current.animate(
++      [{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }],
++      { duration: 900, iterations: Infinity }
++    );
++    return () => animation.cancel();
++  }, [spinning]);
 +
 +  useEffect(() => {
 +    if (!enabled || visible || !ref.current) {
@@ -2317,6 +2567,268 @@ index 0000000..54810e8
 +    result?.error !== 'unauthorized' &&
 +    result?.error !== 'invalid';
 +
++  const shown = !isError && result !== 'pending' && content ? content : '';
++  const providerNote =
++    shown && result !== 'pending' && result?.ok
++      ? result.providerNote
++      : undefined;
++  const providerTip =
++    providerNote && result !== 'pending' ? result?.providerTip : undefined;
++
++  const sendFeedback = (kind: string): void => {
++    const current = feedbackByMessage.get(messageId);
++    if (current?.state !== 'choosing' || !window.LiaoBridge) {
++      return;
++    }
++    clearTimeout(feedbackTimer.current);
++    const attach = current.attach;
++    setFeedback({ state: 'sending' });
++    const settle = (outcome: string): void => {
++      const final: FeedbackState = {
++        state:
++          outcome === 'received' ||
++          outcome === 'limited' ||
++          outcome === 'duplicate'
++            ? outcome
++            : 'failed',
++      };
++      if (feedbackByMessage.get(messageId)?.state !== 'sending') {
++        return;
++      }
++      setFeedback(final);
++      if (final.state === 'limited' || final.state === 'failed') {
++        // Can be pressed again a little later.
++        feedbackTimer.current = setTimeout(() => {
++          if (feedbackByMessage.get(messageId) === final) {
++            setFeedback(undefined);
++          }
++        }, 4000);
++      }
++    };
++    // Liao did not answer in 20 seconds: count it as not sent.
++    const giveUp = setTimeout(() => settle('failed'), 20000);
++    window.LiaoBridge.translationFeedback({
++      messageId,
++      kind,
++      attach,
++      ...(attach ? { text, translated: shown } : {}),
++    }).then(
++      outcome => {
++        clearTimeout(giveUp);
++        settle(outcome);
++      },
++      () => {
++        clearTimeout(giveUp);
++        settle('failed');
++      }
++    );
++  };
++
++  const dark = isDarkTheme();
++  const actionColor =
++    direction === 'outgoing' ? 'inherit' : dark ? '#7EA3FF' : '#2F6BFF';
++  const feedbackOpen = feedback != null;
++  const actionStyle = (visible: boolean) =>
++    ({
++      marginLeft: 6,
++      fontSize: '0.8em',
++      color: actionColor,
++      cursor: 'pointer',
++      opacity: visible ? 0.85 : 0,
++      transition: 'opacity .15s',
++      userSelect: 'none',
++      whiteSpace: 'nowrap',
++    }) as const;
++  const piece = (
++    key: string,
++    label: string,
++    onClick: (() => void) | undefined,
++    extra?: Readonly<Record<string, string>>
++  ): JSX.Element => (
++    <span
++      key={key}
++      {...extra}
++      role={onClick ? 'button' : undefined}
++      style={{ marginLeft: 6, cursor: onClick ? 'pointer' : 'default' }}
++      onMouseDown={onClick ? stopEvent : undefined}
++      onClick={
++        onClick
++          ? event => {
++              stopEvent(event);
++              onClick();
++            }
++          : undefined
++      }
++    >
++      {label}
++    </span>
++  );
++
++  let feedbackPieces: Array<JSX.Element>;
++  if (!feedback) {
++    feedbackPieces = [
++      piece(
++        'open',
++        liaoText(locale, '翻得不对', 'Wrong translation'),
++        () => {
++          const choosing: FeedbackState = { state: 'choosing', attach: false };
++          setFeedback(choosing);
++          // One click counts: no kind picked in 10 seconds, sent as "unspecified".
++          clearTimeout(feedbackTimer.current);
++          feedbackTimer.current = setTimeout(
++            () => sendFeedback('unspecified'),
++            10000
++          );
++        },
++        { 'data-liao-feedback-choice': 'open' }
++      ),
++    ];
++  } else if (feedback.state === 'choosing') {
++    feedbackPieces = [
++      ...FEEDBACK_KINDS.map(([kind, zh, en]) =>
++        piece(kind, liaoText(locale, zh, en), () => sendFeedback(kind), {
++          'data-liao-feedback-choice': kind,
++        })
++      ),
++      // "附上这句" off by default: only the kind, the languages and the
++      // provider go out; ticked, the message and its translation go too.
++      piece(
++        'attach',
++        `${feedback.attach ? '☑' : '☐'} ${liaoText(locale, '附上这句', 'Include this message')}`,
++        () => {
++          const current = feedbackByMessage.get(messageId);
++          if (current?.state === 'choosing') {
++            setFeedback({ state: 'choosing', attach: !current.attach });
++          }
++        },
++        { 'data-liao-feedback-choice': 'attach' }
++      ),
++    ];
++  } else {
++    const words: Readonly<
++      Record<
++        Exclude<FeedbackState['state'], 'choosing'>,
++        readonly [string, string]
++      >
++    > = {
++      sending: ['正在发…', 'Sending…'],
++      received: ['收到，谢谢', 'Got it, thanks'],
++      duplicate: ['这一条已经收到了', 'Already reported'],
++      limited: [
++        '发得太多了，过一会儿再点',
++        'Too many reports, try again later',
++      ],
++      failed: ['没发出去，过一会儿再点', "Couldn't send, try again later"],
++    };
++    const [zh, en] = words[feedback.state];
++    feedbackPieces = [
++      piece(feedback.state, liaoText(locale, zh, en), undefined, {
++        'data-liao-feedback-choice': feedback.state,
++      }),
++    ];
++  }
++
++  const retranslateTitle =
++    flash === 'same'
++      ? liaoText(
++          locale,
++          '换了一家，译文一样',
++          'Another provider gave the same translation'
++        )
++      : flash === 'failed'
++        ? liaoText(
++            locale,
++            '这次没翻成，再点一次',
++            'Could not translate this time. Click again'
++          )
++        : liaoText(locale, '重新翻译', 'Translate again');
++
++  const actions = shown ? (
++    <span data-liao-actions="v1">
++      <span
++        role="button"
++        data-liao-act="explain"
++        style={actionStyle(hover)}
++        onMouseDown={stopEvent}
++        onClick={event => {
++          stopEvent(event);
++          window.LiaoBridge?.explain(text);
++        }}
++      >
++        {liaoText(locale, '解释', 'Explain')}
++      </span>
++      <span
++        ref={spinRef}
++        role="button"
++        data-liao-act="retranslate"
++        data-liao-spinning={spinning ? 'true' : undefined}
++        title={retranslateTitle}
++        aria-label={retranslateTitle}
++        style={{
++          ...actionStyle(hover || spinning || flash != null),
++          fontSize: '0.9em',
++          display: 'inline-block',
++          lineHeight: 1,
++          cursor: spinning ? 'default' : 'pointer',
++        }}
++        onMouseDown={stopEvent}
++        onClick={event => {
++          stopEvent(event);
++          if (spinning || !window.LiaoBridge) {
++            return;
++          }
++          setFlash(undefined);
++          setSpinning(true);
++          const before = shown;
++          const done = (next: LiaoTranslateResult | undefined): void => {
++            setSpinning(false);
++            if (next?.ok && next.translated && next.translated.trim()) {
++              if (nearlySameLiaoText(next.translated, before)) {
++                setFlash('same');
++                if (next.providerNote) {
++                  setResult(next);
++                }
++              } else {
++                rememberShownTranslation(messageId, next.translated);
++                setResult(next);
++              }
++            } else {
++              setFlash('failed');
++            }
++            setTimeout(() => setFlash(undefined), 2000);
++          };
++          window.LiaoBridge.retranslate({ text, messageId }).then(done, () =>
++            done(undefined)
++          );
++        }}
++      >
++        {flash === 'same' ? '✓' : flash === 'failed' ? '!' : '↻'}
++      </span>
++      <span
++        data-liao-act="feedback"
++        data-liao-feedback-open={feedbackOpen ? 'true' : undefined}
++        style={{ ...actionStyle(hover || feedbackOpen), marginLeft: 0 }}
++      >
++        {feedbackPieces}
++      </span>
++    </span>
++  ) : null;
++
++  const providerLine = providerNote ? (
++    <span
++      data-liao-provider="v1"
++      title={providerTip}
++      style={{
++        display: 'block',
++        fontSize: '0.8em',
++        opacity: 0.6,
++        marginTop: 2,
++      }}
++    >
++      {providerNote}
++    </span>
++  ) : null;
++
 +  // Hidden by Liao's switch: translations already shown stay ready; new ones
 +  // start when they are shown again (a hidden line is never on screen).
 +  const hidden = settings.showTranslations === false;
@@ -2340,6 +2852,9 @@ index 0000000..54810e8
 +              : 'waiting'
 +      }
 +      dir="auto"
++      data-liao-direction={direction}
++      onMouseEnter={() => setHover(true)}
++      onMouseLeave={() => setHover(false)}
 +      style={
 +        content
 +          ? {
@@ -2357,6 +2872,8 @@ index 0000000..54810e8
 +      }
 +    >
 +      {content}
++      {actions}
++      {providerLine}
 +      {canRetry ? (
 +        <>
 +          {' '}
@@ -2378,10 +2895,10 @@ index 0000000..54810e8
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..b2a6dfd
+index 0000000..f3bab2c
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,582 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -2407,6 +2924,8 @@ index 0000000..b2a6dfd
 +  LiaoImageRequest,
 +  LiaoNotifyRequest,
 +  LiaoPeerLanguageRequest,
++  LiaoFeedbackRequest,
++  LiaoRetranslateRequest,
 +  LiaoTranslateRequest,
 +  LiaoTranslateResult,
 +  LiaoVoiceRequest,
@@ -2880,6 +3399,13 @@ index 0000000..b2a6dfd
 +    ipcRenderer.invoke('liao-bridge:notify', req),
 +  backTranslate: (translated: string): Promise<string | undefined> =>
 +    ipcRenderer.invoke('liao-bridge:back-translate', translated),
++  retranslate: (req: LiaoRetranslateRequest): Promise<LiaoTranslateResult> =>
++    ipcRenderer.invoke('liao-bridge:retranslate', req),
++  explain: (text: string): void => {
++    ipcRenderer.send('liao-bridge:explain', text);
++  },
++  translationFeedback: (req: LiaoFeedbackRequest): Promise<string> =>
++    ipcRenderer.invoke('liao-bridge:translation-feedback', req),
 +  seeImage: (req: LiaoImageRequest): Promise<boolean> =>
 +    ipcRenderer.invoke('liao-bridge:see-image', req),
 +  transcribe: (req: LiaoVoiceRequest): Promise<boolean> =>
@@ -4471,9 +4997,10 @@ index 0000000..9b47e93
 +}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
+index 0000000..cc22df9
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,983 @@
+@@ -0,0 +1,987 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4546,6 +5073,9 @@ new file mode 100644
 +  original: string;
 +  translated: string;
 +  held: boolean;
++  // 2026-12-19: false when what was typed is not in our language (a third
++  // language pasted in): then it is not shown under the sent message.
++  keep: boolean;
 +  stop: () => void;
 +};
 +
@@ -4920,7 +5450,7 @@ new file mode 100644
 +    }
 +    // 2nd Enter: send what is in the box. Under the sent message Liao shows
 +    // what was typed (only if the translation went out as Liao put it in).
-+    if (sameDraft(entry.translated, text)) {
++    if (sameDraft(entry.translated, text) && entry.keep) {
 +      rememberSentOriginal(conversationId, text, entry.original);
 +    }
 +    clearApplied(quill);
@@ -5003,6 +5533,7 @@ new file mode 100644
 +          original: text,
 +          translated: result.translated,
 +          held,
++          keep: result.ownSource !== false,
 +          stop: () => quill.off('text-change', onChange),
 +        });
 +        setHint({
@@ -5529,9 +6060,10 @@ index 0000000..b9dfdac
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
+index 0000000..c55f009
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,516 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -5577,15 +6109,47 @@ new file mode 100644
 +  // outgoing only (2026-12-19): the box was already in the contact's language
 +  // (translated is the same text): send it as it is on this Enter.
 +  sameLanguage?: boolean;
++  // outgoing only (2026-12-19): false when the box was not in our language
++  // either (French pasted into a Spanish chat): translated as usual, but not
++  // kept as "what was typed", so the sent message gets a line in our language.
++  ownSource?: boolean;
++  // 2026-12-19: "这条由 X 翻译" under the line and its tooltip, the same as
++  // WhatsApp in Liao (another provider did this one).
++  providerNote?: string;
++  providerTip?: string;
 +  // quota | network | server | unauthorized | timeout | disconnected |
 +  // invalid | unavailable | no_language
 +  error?: string;
++}>;
++
++// 2026-12-19: ↻ under a message: translate it again with another provider.
++export type LiaoRetranslateRequest = Readonly<{
++  text: string;
++  messageId: string;
++}>;
++
++// 2026-12-19: 翻得不对 under a message. kind: unspecified | wrong-language |
++// wrong-meaning | untranslated | missing. text / translated only go to Liao
++// when attach (附上这句) is ticked.
++export type LiaoFeedbackRequest = Readonly<{
++  messageId: string;
++  kind: string;
++  attach: boolean;
++  text?: string;
++  translated?: string;
 +}>;
 +
 +export type LiaoBridgeApi = Readonly<{
 +  getState: () => LiaoBridgeState;
 +  subscribe: (listener: () => void) => () => void;
 +  translate: (req: LiaoTranslateRequest) => Promise<LiaoTranslateResult>;
++  // 2026-12-19, the small actions under a translation line (same as WhatsApp
++  // in Liao): ↻ translates again with another provider (charged), 解释 opens
++  // Liao's explanation of the message, 翻得不对 reports a bad translation and
++  // resolves received | limited | failed | duplicate.
++  retranslate: (req: LiaoRetranslateRequest) => Promise<LiaoTranslateResult>;
++  explain: (text: string) => void;
++  translationFeedback: (req: LiaoFeedbackRequest) => Promise<string>;
 +  setPeerLanguage: (req: LiaoPeerLanguageRequest) => Promise<boolean>;
 +  // A new message: Liao shows the notification (who, first line) and opens
 +  // the chat when it is clicked. Resolves false when Liao is not connected,
@@ -5906,7 +6470,7 @@ new file mode 100644
 +    s
 +      .normalize('NFKC')
 +      .toLowerCase()
-+      .match(/[\p{L}\p{N}]+/gu) ?? [];
++      .match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
 +  const wa = words(a);
 +  const wb = words(b);
 +  if (wa.length === 0 || wb.length === 0) {
@@ -5914,6 +6478,14 @@ new file mode 100644
 +  }
 +  if (wa.join(' ') === wb.join(' ')) {
 +    return true;
++  }
++  // 2026-12-19 (operator: "除了英文，其他语言应该也有相同的问题"): Thai,
++  // Japanese, Chinese… do not put spaces between words: compare pairs of
++  // letters instead (80% the same). Liao's NearlySameText is the same rule.
++  if (unspaced(a) || unspaced(b)) {
++    const la = wa.join('');
++    const lb = wb.join('');
++    return la.length >= 4 && lb.length >= 4 && dice(la, lb) >= 0.8;
 +  }
 +  if (wa.length < 3 || wb.length < 3) {
 +    return false;
@@ -5927,6 +6499,33 @@ new file mode 100644
 +    }
 +  }
 +  return shared / (sa.size + sb.size - shared) >= 0.7;
++}
++
++const UNSPACED =
++  /[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF\u3040-\u30FF\u3400-\u9FFF]/gu;
++
++function unspaced(s: string): boolean {
++  return (s.match(UNSPACED) ?? []).length >= 4;
++}
++
++function dice(a: string, b: string): number {
++  const pairs = (s: string): Map<string, number> => {
++    const map = new Map<string, number>();
++    const chars = [...s];
++    for (let i = 0; i + 1 < chars.length; i += 1) {
++      const pair = `${chars[i] ?? ''}${chars[i + 1] ?? ''}`;
++      map.set(pair, (map.get(pair) ?? 0) + 1);
++    }
++    return map;
++  };
++  const pa = pairs(a);
++  const pb = pairs(b);
++  let shared = 0;
++  for (const [pair, n] of pa) {
++    shared += Math.min(n, pb.get(pair) ?? 0);
++  }
++  const total = Math.max(1, [...a].length - 1) + Math.max(1, [...b].length - 1);
++  return (2 * shared) / total;
 +}
 +
 +function sentKey(conversationId: string | undefined, text: string): string {
@@ -6047,9 +6646,10 @@ index ff12b28..4715424 100644
        case NotificationType.Reaction: {
 diff --git a/ts/test-node/liao/liaoNotes_test.std.ts b/ts/test-node/liao/liaoNotes_test.std.ts
 new file mode 100644
+index 0000000..a6ae804
 --- /dev/null
 +++ b/ts/test-node/liao/liaoNotes_test.std.ts
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,169 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -6140,6 +6740,41 @@ new file mode 100644
 +      assert.isFalse(
 +        nearlySameLiaoText('Eu tenho um carro novo', 'Yo tengo un coche nuevo')
 +      );
++    });
++
++    // 2026-12-19, operator: "除了英文，其他语言应该也有相同的问题".
++    it('tells polishing from translating in any language', () => {
++      // Thai and Japanese have no spaces between words: compared by letters.
++      assert.isTrue(
++        nearlySameLiaoText('พรุ่งนี้เจอกันนะ', 'พรุ่งนี้เจอกันนะครับ')
++      );
++      assert.isTrue(
++        nearlySameLiaoText('明日また連絡しますね', '明日また連絡します。')
++      );
++      assert.isTrue(
++        nearlySameLiaoText('Нет проблем, до завтра', 'Нет проблем, до завтра!')
++      );
++      assert.isTrue(
++        nearlySameLiaoText(
++          'Muchas gracias, nos vemos mañana',
++          'Muchas gracias, ¡nos vemos mañana!'
++        )
++      );
++      assert.isFalse(
++        nearlySameLiaoText(
++          '我明天去东京见客户',
++          '明日東京に行って顧客に会います'
++        )
++      );
++      assert.isFalse(nearlySameLiaoText('ขอบคุณมากครับ', '非常感谢'));
++      assert.isFalse(nearlySameLiaoText('明天见', 'See you tomorrow'));
++    });
++
++    it('keeps nothing for pasted Thai or Spanish that went out polished', () => {
++      rememberSentOriginal('c7', 'พรุ่งนี้เจอกันนะครับ', 'พรุ่งนี้เจอกันนะ');
++      assert.isUndefined(sentOriginal('c7', 'พรุ่งนี้เจอกันนะครับ'));
++      rememberSentOriginal('c7', '¡Nos vemos mañana!', 'Nos vemos mañana');
++      assert.isUndefined(sentOriginal('c7', '¡Nos vemos mañana!'));
 +    });
 +
 +    it('compares like the eye does', () => {
