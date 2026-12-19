@@ -1,9 +1,9 @@
 diff --git a/app/liao_bridge.main.ts b/app/liao_bridge.main.ts
 new file mode 100644
-index 0000000..57594fe
+index 0000000..41e4788
 --- /dev/null
 +++ b/app/liao_bridge.main.ts
-@@ -0,0 +1,891 @@
+@@ -0,0 +1,913 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -103,6 +103,9 @@ index 0000000..57594fe
 +
 +// The last copy of each piece Liao draws around the box, by name.
 +const lastPanels = new Map<string, { panel: string; data: unknown }>();
++// The last list of chats with a customer note (hashed chat keys + note), so a
++// window that shows up later still shows the notes in the chat list.
++let lastNoteList: ReadonlyArray<{ chatKey: string; text: string }> = [];
 +
 +function setState(next: LiaoBridgeState): void {
 +  state = next;
@@ -240,6 +243,24 @@ index 0000000..57594fe
 +        tip: text(message.tip, 200),
 +        editLabel: text(message.editLabel, 40),
 +      });
++    }
++  } else if (message.type === 'contactNoteList') {
++    // 2026-12-19 (a paying customer: "这个名字能不能不要，直接备注"): every chat
++    // of this account that has a customer note, by hashed key. The chat list
++    // shows the note in place of the name (the name stays in the tooltip).
++    const notes = Array.isArray(message.notes) ? message.notes : [];
++    lastNoteList = notes
++      .slice(0, 2000)
++      .map((entry: unknown) => {
++        const e = (entry ?? {}) as Record<string, unknown>;
++        return {
++          chatKey: typeof e.chatKey === 'string' ? e.chatKey.slice(0, 128) : '',
++          text: typeof e.text === 'string' ? e.text.slice(0, 500) : '',
++        };
++      })
++      .filter(entry => entry.chatKey && entry.text.trim());
++    if (rendererContents && !rendererContents.isDestroyed()) {
++      rendererContents.send('liao-bridge:contact-note-list', lastNoteList);
 +    }
 +  } else if (
 +    message.type === 'openChat' &&
@@ -864,6 +885,7 @@ index 0000000..57594fe
 +      for (const panel of lastPanels.values()) {
 +        event.sender.send('liao-bridge:composer-panel', panel);
 +      }
++      event.sender.send('liao-bridge:contact-note-list', lastNoteList);
 +    }
 +    if (typeof signedIn === 'boolean') {
 +      reportSignedIn(signedIn);
@@ -1437,6 +1459,79 @@ index 7c0f5da..0fc6032 100644
          {this.#renderPreview()}
          {this.#renderAttachmentTooBig()}
          {this.#renderPayment()}
+diff --git a/ts/components/conversationList/ConversationListItem.dom.tsx b/ts/components/conversationList/ConversationListItem.dom.tsx
+index aba07ed..22a5026 100644
+--- a/ts/components/conversationList/ConversationListItem.dom.tsx
++++ b/ts/components/conversationList/ConversationListItem.dom.tsx
+@@ -17,6 +17,9 @@ import type { BadgeType } from '../../badges/types.std.ts';
+ import { isSignalConversation } from '../../util/isReservedConversation.dom.ts';
+ import { RenderLocation } from '../conversation/MessageTextRenderer.dom.tsx';
+ import type { LastMessageStatus } from '../../model-types.std.ts';
++import { useLiaoListName } from '../../liao/LiaoListName.dom.tsx';
++import { listNameTooltip } from '../../liao/listNotes.std.ts';
++import { liaoText } from '../../liao/types.std.ts';
+ 
+ const EMPTY_OBJECT = Object.freeze(Object.create(null));
+ 
+@@ -108,21 +111,47 @@ export const ConversationListItem: FunctionComponent<Props> = memo(
+     const isMuted = Boolean(muteExpiresAt && Date.now() < muteExpiresAt);
+     const isSomeoneTyping =
+       Object.keys(typingContactIdTimestamps ?? {}).length > 0;
+-    const headerName = (
+-      <>
+-        {isMe ? (
+-          <ContactName
+-            className="module-conversation-list__item--contact-or-conversation__content__header__name__contact-name"
+-            isMe={isMe}
+-            title={i18n('icu:noteToSelf')}
+-          />
+-        ) : (
++    // Liao Secure: the customer note in place of the name (name in tooltip).
++    const liaoName = useLiaoListName(id);
++    let contactName: JSX.Element;
++    if (isMe) {
++      contactName = (
++        <ContactName
++          className="module-conversation-list__item--contact-or-conversation__content__header__name__contact-name"
++          isMe={isMe}
++          title={i18n('icu:noteToSelf')}
++        />
++      );
++    } else if (liaoName) {
++      contactName = (
++        <span
++          data-liao-list-note=""
++          title={listNameTooltip(
++            title,
++            liaoName.note,
++            liaoText(i18n.getLocale(), '原名：', 'Name: ')
++          )}
++          style={{ display: 'contents' }}
++        >
+           <ContactName
+             className="module-conversation-list__item--contact-or-conversation__content__header__name__contact-name"
+             isSignalConversation={isSignalConversation({ id, serviceId })}
+-            title={title}
++            title={liaoName.name}
+           />
+-        )}
++        </span>
++      );
++    } else {
++      contactName = (
++        <ContactName
++          className="module-conversation-list__item--contact-or-conversation__content__header__name__contact-name"
++          isSignalConversation={isSignalConversation({ id, serviceId })}
++          title={title}
++        />
++      );
++    }
++    const headerName = (
++      <>
++        {contactName}
+         {isMuted && (
+           <div className="module-conversation-list__item--contact-or-conversation__content__header__name__mute-icon" />
+         )}
 diff --git a/ts/components/installScreen/InstallScreenSignalLogo.dom.tsx b/ts/components/installScreen/InstallScreenSignalLogo.dom.tsx
 index d1e9938..6414ba4 100644
 --- a/ts/components/installScreen/InstallScreenSignalLogo.dom.tsx
@@ -1619,6 +1714,46 @@ index 0000000..946d089
 +      {text || note.addLabel}
 +    </button>
 +  );
++}
+diff --git a/ts/liao/LiaoListName.dom.tsx b/ts/liao/LiaoListName.dom.tsx
+new file mode 100644
+index 0000000..c6dc44b
+--- /dev/null
++++ b/ts/liao/LiaoListName.dom.tsx
+@@ -0,0 +1,34 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure: the chat list shows the customer note in place of the name
++// (2026-12-19, a paying customer: "这个名字能不能不要，直接备注"). The name
++// Signal knows stays in the tooltip, in the header and everywhere else.
++// Liao's "在聊天列表显示备注" switch off = Liao sends an empty list = names.
++
++import { useSyncExternalStore } from 'react';
++
++import { listNameFromNote } from './listNotes.std.ts';
++
++const noop = () => () => undefined;
++const zero = () => 0;
++
++/** The note of this chat, if Liao has one (undefined without Liao). */
++export function useLiaoListNote(conversationId: string): string | undefined {
++  const bridge = window.LiaoBridge;
++  // Re-render when Liao sends a new list; the lookup itself is cheap.
++  useSyncExternalStore(
++    bridge?.subscribeListNotes ?? noop,
++    bridge?.getListNotesVersion ?? zero
++  );
++  return bridge?.getListNote(conversationId);
++}
++
++/** What the row shows instead of the name, and the note (for the tooltip). */
++export function useLiaoListName(
++  conversationId: string
++): { name: string; note: string } | undefined {
++  const note = useLiaoListNote(conversationId);
++  const name = listNameFromNote(note);
++  return note && name ? { name, note } : undefined;
 +}
 diff --git a/ts/liao/LiaoMessageMedia.dom.tsx b/ts/liao/LiaoMessageMedia.dom.tsx
 new file mode 100644
@@ -2243,19 +2378,21 @@ index 0000000..54810e8
 +}
 diff --git a/ts/liao/bridge.preload.ts b/ts/liao/bridge.preload.ts
 new file mode 100644
-index 0000000..0fd00ae
+index 0000000..b2a6dfd
 --- /dev/null
 +++ b/ts/liao/bridge.preload.ts
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,573 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
 +// Liao Secure: renderer side of the Liao link (see app/liao_bridge.main.ts).
 +
++import { createHash } from 'node:crypto';
 +import { ipcRenderer } from 'electron';
 +
 +import * as broadcast from './broadcast.preload.ts';
 +import { shownTranslation } from './types.std.ts';
++import { parseListNotes } from './listNotes.std.ts';
 +
 +import type {
 +  LiaoBridgeApi,
@@ -2696,6 +2833,37 @@ index 0000000..0fd00ae
 +  }
 +});
 +
++// Every chat of this account with a customer note (by the hashed chat key
++// Liao knows), for the chat list. The key is worked out here the same way
++// app/liao_bridge.main.ts does, so no conversation id ever goes to Liao.
++let listNotes = new Map<string, string>();
++let listNotesVersion = 0;
++const listNoteListeners = new Set<() => void>();
++const chatKeys = new Map<string, string>();
++
++function chatKeyOf(conversationId: string): string {
++  let key = chatKeys.get(conversationId);
++  if (key === undefined) {
++    key = createHash('sha256')
++      .update(`liao-secure:${conversationId}`)
++      .digest('hex')
++      .slice(0, 32);
++    if (chatKeys.size > 5000) {
++      chatKeys.clear();
++    }
++    chatKeys.set(conversationId, key);
++  }
++  return key;
++}
++
++ipcRenderer.on('liao-bridge:contact-note-list', (_event, data: unknown) => {
++  listNotes = parseListNotes(data);
++  listNotesVersion += 1;
++  for (const listener of listNoteListeners) {
++    listener();
++  }
++});
++
 +const api: LiaoBridgeApi = {
 +  getState: () => state,
 +  subscribe: listener => {
@@ -2763,6 +2931,17 @@ index 0000000..0fd00ae
 +      conversationId,
 +      text: text.slice(0, 500),
 +    });
++  },
++  getListNote: (conversationId: string) =>
++    listNotes.size > 0 && conversationId
++      ? listNotes.get(chatKeyOf(conversationId))
++      : undefined,
++  getListNotesVersion: () => listNotesVersion,
++  subscribeListNotes: listener => {
++    listNoteListeners.add(listener);
++    return () => {
++      listNoteListeners.delete(listener);
++    };
 +  },
 +  setComposerAccess: access => {
 +    composer = access;
@@ -4292,10 +4471,10 @@ index 0000000..9b47e93
 +}
 diff --git a/ts/liao/composerTranslate.dom.tsx b/ts/liao/composerTranslate.dom.tsx
 new file mode 100644
-index 0000000..62b5958
+index 0000000..b3874fe
 --- /dev/null
 +++ b/ts/liao/composerTranslate.dom.tsx
-@@ -0,0 +1,961 @@
+@@ -0,0 +1,982 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -4789,6 +4968,27 @@ index 0000000..62b5958
 +  translation.then(
 +    result => {
 +      busy.delete(quill);
++      if (
++        result.ok &&
++        (result.sameLanguage === true ||
++          (result.translated !== undefined &&
++            sameDraft(result.translated, text)))
++      ) {
++        // 2026-12-19 (a paying customer pasted English replies into an
++        // English chat): already in the contact's language. Nothing to put
++        // in the box and nothing to show above it: send it now, as typed (the
++        // same as WhatsApp in Liao). Nothing is kept as "what was typed", so
++        // the message gets its line in our language like any other.
++        setHint(undefined);
++        if (quill.getText().trim() && sameDraft(quill.getText(), text)) {
++          window.LiaoBridge?.runPanelAction({
++            panel: 'composer',
++            action: 'sent',
++          });
++          send();
++        }
++        return;
++      }
 +      if (result.ok && result.translated && result.translated.trim()) {
 +        setText(result.translated);
 +        const onChange = () => {
@@ -5257,12 +5457,82 @@ index 0000000..62b5958
 +    </div>
 +  );
 +}
+diff --git a/ts/liao/listNotes.std.ts b/ts/liao/listNotes.std.ts
+new file mode 100644
+index 0000000..b9dfdac
+--- /dev/null
++++ b/ts/liao/listNotes.std.ts
+@@ -0,0 +1,64 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++// Liao Secure: the customer note in place of the name in the chat list
++// (2026-12-19, a paying customer: "这个名字能不能不要，直接备注"). Liao sends
++// every chat of this account that has a note, by the same hashed chat key it
++// knows from translations; the list shows the note's first line instead of
++// the name, and the name stays in the tooltip. Only on this computer.
++
++export type LiaoListNoteEntry = Readonly<{ chatKey: string; text: string }>;
++
++// The longest name the list row gets (the row cuts it off anyway).
++const MAX_LIST_NAME = 60;
++
++/** chat key → note, from what the main process forwards. Junk is dropped. */
++export function parseListNotes(data: unknown): Map<string, string> {
++  const notes = new Map<string, string>();
++  if (!Array.isArray(data)) {
++    return notes;
++  }
++  for (const entry of data.slice(0, 2000)) {
++    const e = (entry ?? {}) as Record<string, unknown>;
++    if (
++      typeof e.chatKey === 'string' &&
++      e.chatKey &&
++      typeof e.text === 'string' &&
++      e.text.trim()
++    ) {
++      notes.set(e.chatKey, e.text.slice(0, 500));
++    }
++  }
++  return notes;
++}
++
++/**
++ * What the list row shows for a note: its first non-empty line, spaces
++ * collapsed, cut at 60 characters. Undefined for an empty note (the row then
++ * keeps Signal's own name).
++ */
++export function listNameFromNote(note: string | undefined): string | undefined {
++  if (!note) {
++    return undefined;
++  }
++  const line = note
++    .split(/\r?\n/)
++    .map(part => part.replace(/\s+/g, ' ').trim())
++    .find(part => part.length > 0);
++  if (!line) {
++    return undefined;
++  }
++  const chars = Array.from(line);
++  return chars.length > MAX_LIST_NAME
++    ? `${chars.slice(0, MAX_LIST_NAME).join('')}…`
++    : line;
++}
++
++/** The row's tooltip: the name Signal knows, then the whole note. */
++export function listNameTooltip(
++  title: string,
++  note: string,
++  nameLabel: string
++): string {
++  return `${nameLabel}${title}\n${note.trim()}`;
++}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..c0177ec
+index 0000000..78eb506
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,406 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -5305,6 +5575,9 @@ index 0000000..c0177ec
 +  // outgoing only: Liao's check before it goes in the box (numbers that do
 +  // not match, a link that got lost…). hold = do not send on the next Enter.
 +  check?: Readonly<{ text: string; hold: boolean }>;
++  // outgoing only (2026-12-19): the box was already in the contact's language
++  // (translated is the same text): send it as it is on this Enter.
++  sameLanguage?: boolean;
 +  // quota | network | server | unauthorized | timeout | disconnected |
 +  // invalid | unavailable | no_language
 +  error?: string;
@@ -5359,6 +5632,12 @@ index 0000000..c0177ec
 +  getContactNote: () => LiaoContactNote | undefined;
 +  subscribeContactNote: (listener: () => void) => () => void;
 +  saveContactNote: (conversationId: string, text: string) => void;
++  // 2026-12-19: the note of any chat with one (for the chat list, where it
++  // replaces the name); listNotesVersion changes whenever Liao sends a new
++  // list, for useSyncExternalStore.
++  getListNote: (conversationId: string) => string | undefined;
++  getListNotesVersion: () => number;
++  subscribeListNotes: (listener: () => void) => () => void;
 +}>;
 +
 +export type LiaoContactNote = Readonly<{
@@ -5608,6 +5887,11 @@ index 0000000..c0177ec
 +  }
 +}
 +
++/** Same text once spaces are collapsed (what the eye sees as the same). */
++export function sameLiaoText(a: string, b: string): boolean {
++  return a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
++}
++
 +function sentKey(conversationId: string | undefined, text: string): string {
 +  return `${conversationId ?? ''}|${text.replace(/\s+/g, ' ').trim()}`;
 +}
@@ -5621,6 +5905,16 @@ index 0000000..c0177ec
 +    return;
 +  }
 +  const key = sentKey(conversationId, sent);
++  // 2026-12-19 (a paying customer: his English replies had nothing under
++  // them): the box already held the contact's language and went out as it
++  // was. "What was typed" is then the message itself, which shows nothing:
++  // keep nothing, so the message is put into our language like any other.
++  if (sameLiaoText(sent, original)) {
++    if (sentOriginals.delete(key)) {
++      saveSentOriginals();
++    }
++    return;
++  }
 +  sentOriginals.delete(key);
 +  sentOriginals.set(key, original.trim());
 +  if (sentOriginals.size > SENT_LIMIT) {
@@ -5636,7 +5930,10 @@ index 0000000..c0177ec
 +  conversationId: string | undefined,
 +  text: string
 +): string | undefined {
-+  return sentOriginals.get(sentKey(conversationId, text));
++  const typed = sentOriginals.get(sentKey(conversationId, text));
++  // Kept by an older version for a message sent as typed: as if not kept,
++  // so it is translated now (his earlier messages get their line too).
++  return typed !== undefined && !sameLiaoText(typed, text) ? typed : undefined;
 +}
 +
 +export function shownTranslation(messageId: string): string | undefined {
@@ -5706,6 +6003,104 @@ index ff12b28..4715424 100644
      switch (type) {
        case NotificationType.Message:
        case NotificationType.Reaction: {
+diff --git a/ts/test-node/liao/liaoNotes_test.std.ts b/ts/test-node/liao/liaoNotes_test.std.ts
+new file mode 100644
+index 0000000..928a166
+--- /dev/null
++++ b/ts/test-node/liao/liaoNotes_test.std.ts
+@@ -0,0 +1,92 @@
++// Copyright 2026 Liao Team
++// SPDX-License-Identifier: AGPL-3.0-only
++
++import { assert } from 'chai';
++
++import {
++  rememberSentOriginal,
++  sameLiaoText,
++  sentOriginal,
++} from '../../liao/types.std.ts';
++import {
++  listNameFromNote,
++  listNameTooltip,
++  parseListNotes,
++} from '../../liao/listNotes.std.ts';
++
++describe('Liao Secure', () => {
++  // 2026-12-19, a paying customer: his English replies (pasted into an
++  // English chat) had an empty space under them instead of Chinese.
++  describe('what was typed under a sent message', () => {
++    it('keeps what was typed when it was translated', () => {
++      rememberSentOriginal('c1', 'Ten years is impressive!', '十年很厉害！');
++      assert.strictEqual(
++        sentOriginal('c1', 'Ten years is impressive!'),
++        '十年很厉害！'
++      );
++    });
++
++    it('keeps nothing when the box went out as typed', () => {
++      rememberSentOriginal(
++        'c1',
++        'I drive a school bus',
++        'I drive a school bus'
++      );
++      assert.isUndefined(sentOriginal('c1', 'I drive a school bus'));
++      rememberSentOriginal('c1', 'Hello  there ', ' Hello there');
++      assert.isUndefined(sentOriginal('c1', 'Hello there'));
++    });
++
++    it('drops an entry that turned into the message itself', () => {
++      rememberSentOriginal('c2', 'Good morning', '早上好');
++      rememberSentOriginal('c2', 'Good morning', 'Good morning');
++      assert.isUndefined(sentOriginal('c2', 'Good morning'));
++    });
++
++    it('is per chat', () => {
++      rememberSentOriginal('c3', 'See you', '回头见');
++      assert.isUndefined(sentOriginal('c4', 'See you'));
++    });
++
++    it('compares like the eye does', () => {
++      assert.isTrue(sameLiaoText(' a\n b ', 'a b'));
++      assert.isFalse(sameLiaoText('a b', 'a  c'));
++    });
++  });
++
++  // 2026-12-19, same customer: "这个名字能不能不要，直接备注".
++  describe('customer note in the chat list', () => {
++    it('reads the list Liao sends and drops junk', () => {
++      const notes = parseListNotes([
++        { chatKey: 'k1', text: '校车司机 Curt' },
++        { chatKey: 'k2', text: '   ' },
++        { chatKey: '', text: 'x' },
++        { text: 'y' },
++        null,
++        'junk',
++      ]);
++      assert.deepEqual([...notes], [['k1', '校车司机 Curt']]);
++      assert.strictEqual(parseListNotes({ a: 1 }).size, 0);
++      assert.strictEqual(parseListNotes(undefined).size, 0);
++    });
++
++    it('shows the first line, cut short', () => {
++      assert.strictEqual(
++        listNameFromNote('\n  校车司机   Curt \n喜欢钓鱼'),
++        '校车司机 Curt'
++      );
++      assert.isUndefined(listNameFromNote(' \n '));
++      assert.isUndefined(listNameFromNote(undefined));
++      const long = listNameFromNote('长'.repeat(80));
++      assert.strictEqual(Array.from(long ?? '').length, 61);
++      assert.isTrue(long?.endsWith('…'));
++    });
++
++    it('keeps the real name in the tooltip', () => {
++      assert.strictEqual(
++        listNameTooltip('Curt Roush', ' 校车司机\n喜欢钓鱼 ', '原名：'),
++        '原名：Curt Roush\n校车司机\n喜欢钓鱼'
++      );
++    });
++  });
++});
 diff --git a/ts/types/RendererConfig.std.ts b/ts/types/RendererConfig.std.ts
 index 5ce3369..fcb151a 100644
 --- a/ts/types/RendererConfig.std.ts
