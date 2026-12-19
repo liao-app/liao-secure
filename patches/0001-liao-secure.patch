@@ -6060,10 +6060,10 @@ index 0000000..b9dfdac
 +}
 diff --git a/ts/liao/types.std.ts b/ts/liao/types.std.ts
 new file mode 100644
-index 0000000..c55f009
+index 0000000..d7eb4b9
 --- /dev/null
 +++ b/ts/liao/types.std.ts
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,525 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -6466,11 +6466,17 @@ index 0000000..c55f009
 +  if (sameLiaoText(a, b)) {
 +    return true;
 +  }
++  // Links, e-mail addresses and bare numbers are not words here: a product
++  // link with "这个" after it comes back as the link with "this" after it,
++  // and the dozen words inside the link would make the two look the same.
 +  const words = (s: string): Array<string> =>
-+    s
-+      .normalize('NFKC')
-+      .toLowerCase()
-+      .match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
++    (
++      s
++        .normalize('NFKC')
++        .replace(LINK_OR_EMAIL, ' ')
++        .toLowerCase()
++        .match(/[\p{L}\p{M}\p{N}]+/gu) ?? []
++    ).filter(w => !/^\p{N}+$/u.test(w));
 +  const wa = words(a);
 +  const wb = words(b);
 +  if (wa.length === 0 || wb.length === 0) {
@@ -6500,6 +6506,9 @@ index 0000000..c55f009
 +  }
 +  return shared / (sa.size + sb.size - shared) >= 0.7;
 +}
++
++const LINK_OR_EMAIL =
++  /(?:https?:\/\/|www\.)[^\s<>"'\u3000-\u303F\uFF00-\uFFEF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\u0E00-\u0E7F]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/giu;
 +
 +const UNSPACED =
 +  /[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF\u3040-\u30FF\u3400-\u9FFF]/gu;
@@ -6646,10 +6655,10 @@ index ff12b28..4715424 100644
        case NotificationType.Reaction: {
 diff --git a/ts/test-node/liao/liaoNotes_test.std.ts b/ts/test-node/liao/liaoNotes_test.std.ts
 new file mode 100644
-index 0000000..a6ae804
+index 0000000..6a7b73e
 --- /dev/null
 +++ b/ts/test-node/liao/liaoNotes_test.std.ts
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,182 @@
 +// Copyright 2026 Liao Team
 +// SPDX-License-Identifier: AGPL-3.0-only
 +
@@ -6768,6 +6777,19 @@ index 0000000..a6ae804
 +      );
 +      assert.isFalse(nearlySameLiaoText('ขอบคุณมากครับ', '非常感谢'));
 +      assert.isFalse(nearlySameLiaoText('明天见', 'See you tomorrow'));
++      // A link with a word or two of our language after it is not "the same".
++      assert.isFalse(
++        nearlySameLiaoText(
++          'https://www.amazon.com/dp/B0ABCDEF12/ref=sr_1_3?keywords=wireless+earbuds&qid=1734 这个',
++          'https://www.amazon.com/dp/B0ABCDEF12/ref=sr_1_3?keywords=wireless+earbuds&qid=1734 this one'
++        )
++      );
++      assert.isTrue(
++        nearlySameLiaoText(
++          'https://example.com/a Sounds good, see you tomorrow!',
++          'https://example.com/a That sounds good, see you tomorrow!'
++        )
++      );
 +    });
 +
 +    it('keeps nothing for pasted Thai or Spanish that went out polished', () => {
